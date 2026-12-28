@@ -12,7 +12,9 @@ SEE LICENSE
 ## Fatigue CLI
 
 There is a simple CLI command to make one off memory patches or to dry-run finding processes by various
-names. Download from releases and run `fatigue --help` for usage.
+names. Download `fatigue` from [releases](https://github.com/jwhutchison/MemoryFatigue/releases), make it executable
+with `chmod +x fatigue`, and run `./fatigue --help` for usage. It is a single file without dependencies, for any 64-bit
+x86 Linux.
 
 This CLI tool works with PE files in Linux memory (e.g. Windows games running in Wine) and native 64-bit Elf files.
 Patching Elf files is still experimental, so it asks for confirmation unless you use `--yes`.
@@ -175,7 +177,11 @@ Basic library use:
 
 ## Building
 
-See `CMakeLists.txt` and `demo.cpp` for a good example.
+See `CMakeLists.txt` and `demo.cpp` for a good example. Use `-DFATIGUE_STATIC=ON` to build tools that run on any
+distribution.
+
+To make a release, change the version in `CMakeLists.txt`, and push a tag with the same version, like `v2.0.0`. CI
+builds and tests the files, and adds them to a draft release.
 
 ## Testing
 
