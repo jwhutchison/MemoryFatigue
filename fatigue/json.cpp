@@ -42,6 +42,12 @@ namespace fatigue::json {
 
     void Array::add(const Object& value) { m_values.push_back(value.toString()); }
 
+    void Array::addNumber(const std::string& value)
+    {
+        const bool isNumber = !value.empty() && value.find_first_not_of("0123456789+-.e") == std::string::npos;
+        m_values.push_back(isNumber ? value : quote(value));
+    }
+
     std::string Array::toString() const
     {
         std::string out = "[";

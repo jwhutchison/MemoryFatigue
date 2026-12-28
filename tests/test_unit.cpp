@@ -91,6 +91,24 @@ TEST(hex_matches)
     CHECK(!hex::matches({}, ""));
 }
 
+TEST(typed_values)
+{
+    CHECK(value::toHex("AA ??") == "AA ??");
+    CHECK(value::toHex("int16:-2") == "FE FF");
+    CHECK(value::toHex("uint32:0xDEADBEEF") == "EF BE AD DE");
+    CHECK(value::toHex("float:60") == "00 00 70 42");
+    CHECK(value::toHex("utf16:a:b") == "61 00 3A 00 62 00");
+    for (auto bad : {"int8:200", "uint8:-1", "int32:", "int32: 1", "int32:1x", "int32:0x", "float:abc", "utf8:", "utf8:\xFF", "utf16:\xC0\x80",
+                     "utf8:\xED\xA0\x80", "utf8:\xE2\x82", ":1", "INT8:1"})
+        CHECK_THROWS(std::invalid_argument, value::toHex(bad));
+    for (auto text : {"a", "\xC3\xA9", "\xE2\x82\xAC", "\xF0\x9F\x98\x80x"})
+        CHECK(value::toText(value::Type::Utf16, value::toBytes(value::Type::Utf16, text)) == text);
+    CHECK(value::toText(value::Type::Utf16, {0x00, 0xD8, 0x41, 0x00}) == "\xEF\xBF\xBD\x41"); // half a pair
+    CHECK(value::toText(value::Type::Int8, {0xFF}) == "-1");
+    CHECK(value::toText(value::Type::Float, value::toBytes(value::Type::Float, "0.1")) == "0.1");
+    CHECK(value::parseOffsets("0x10, -8,0") == std::vector<int64_t>{16, -8, 0});
+}
+
 TEST(json_strings)
 {
     CHECK(json::quote("a\"b\\c\n\x01") == "\"a\\\"b\\\\c\\n\\u0001\"");

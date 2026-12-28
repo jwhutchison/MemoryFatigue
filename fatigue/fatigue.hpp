@@ -11,3 +11,5 @@
 #include "Patch.hpp"
 #include "PatchFile.hpp"
 #include "json.hpp"
+#include "value.hpp"
+#include "scan.hpp"

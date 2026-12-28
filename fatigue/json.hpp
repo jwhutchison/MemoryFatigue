@@ -21,6 +21,8 @@ namespace fatigue::json {
     public:
         void add(std::string_view value) { m_values.push_back(quote(value)); }
         void add(const Object& value);
+        /** Add a number that is already text. Anything JSON has no number for (infinity) is added as a string */
+        void addNumber(const std::string& value);
         std::string toString() const;
     };
 
