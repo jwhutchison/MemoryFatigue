@@ -63,6 +63,13 @@ namespace fatigue::scan {
         return query;
     }
 
+    bool Query::matches(const std::vector<uint8_t>& data) const
+    {
+        bool found = false;
+        if (data.size() == size()) findMatches(data.data(), 1, *this, [&](size_t) { found = true; });
+        return found;
+    }
+
     Scanner::Scanner(pid_t pid, std::function<bool(const proc::Map&)> filter)
     {
         auto files = std::make_shared<Files>();

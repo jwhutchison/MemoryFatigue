@@ -389,6 +389,124 @@ TEST(narrowing_down_unaligned) { checkNarrowing<uint16_t>(value::Type::UInt16, 1
 TEST(narrowing_down_float) { checkNarrowing<float>(value::Type::Float, 4, 4); }
 TEST(narrowing_down_far_apart) { checkNarrowing<double>(value::Type::Double, 64, 5); }
 
+/** Compare with a simple search, on random pointers between a few pages. Two of those are modules */
+template <typename Pointer>
+static void checkPointers(int flags, unsigned seed)
+{
+    const size_t pages = 6, size = PAGE * pages, perPage = PAGE / sizeof(Pointer);
+    auto* memory = static_cast<uint8_t*>(mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | flags, -1, 0));
+    if (memory == MAP_FAILED) throw std::runtime_error("mmap");
+    const uintptr_t base = reinterpret_cast<uintptr_t>(memory);
+    auto* slots = reinterpret_cast<Pointer*>(memory);
+    std::mt19937 random(seed);
+    // The other numbers are not pointers, or point to a module, or are not aligned
+    for (size_t i = 0; i < 900; i++) slots[random() % (pages * perPage)] = base + random() % (size / 4) * 4;
+    for (size_t i = 0; i < 400; i++) slots[random() % (pages * perPage)] = random();
+    for (size_t i = 0; i < 50; i++) slots[random() % (pages * perPage)] = base + random() % size;
+    slots[3 * perPage + 5] = base + PAGE * 3 + 5 * sizeof(Pointer); // points to itself
+
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        alarm(60);
+        volatile uint8_t sum = 0;
+        for (size_t i = 0; i < size; i += PAGE) sum = sum + memory[i];
+        if (write(ready[1], "x", 1) != 1) _exit(1);
+        for (;;) pause();
+    }
+    char byte;
+    CHECK(read(ready[0], &byte, 1) == 1);
+    close(ready[0]);
+    close(ready[1]);
+    CHECK(proc::attach(pid));
+    const scan::Scanner scanner(pid, [&](const proc::Map& map) { return map.contains(base); });
+    CHECK(proc::detach(pid));
+
+    // These don't end at a page, and are in the same map as everything else
+    const std::vector<pointers::Module> modules{
+        {Region(pid, base + PAGE, base + PAGE * 2 - 64, "a file+1.exe"), true},
+        {Region(pid, base + PAGE * 4, base + PAGE * 5 + 64, "b.dll"), false},
+    };
+    auto isModule = [&](uintptr_t at) { return modules[0].region.contains(at) || modules[1].region.contains(at); };
+    auto isPointer = [&](uintptr_t value) { return value >= base && value < base + size && value % 4 == 0 && !isModule(value); };
+
+    pointers::Options options;
+    options.pointerSize = sizeof(Pointer);
+    options.maxOffset = 240;
+    options.depth = 4;
+    const uintptr_t target = base + PAGE * 3 + 1234;
+
+    std::vector<std::string> expected;
+    for (auto& module : modules) {
+        for (uintptr_t start = module.region.start; start < module.region.end; start += sizeof(Pointer)) {
+            std::vector<uintptr_t> path{start};
+            std::vector<int64_t> offsets;
+            auto visit = [&](auto& self) -> void {
+                const uintptr_t value = slots[(path.back() - base) / sizeof(Pointer)];
+                if (!isPointer(value)) return;
+                if (target >= value && target - value <= options.maxOffset) {
+                    offsets.push_back(target - value);
+                    expected.push_back(pointers::Chain{module.region.name, start - module.region.start, offsets}.toString());
+                    offsets.pop_back();
+                }
+                if (path.size() == size_t(options.depth)) return;
+                for (uintptr_t next = value; next <= value + options.maxOffset && next < base + size; next++) {
+                    if ((next - base) % sizeof(Pointer) != 0 || isModule(next) || std::ranges::contains(path, next)) continue;
+                    path.push_back(next);
+                    offsets.push_back(next - value);
+                    self(self);
+                    path.pop_back();
+                    offsets.pop_back();
+                }
+            };
+            visit(visit);
+        }
+    }
+
+    const auto found = pointers::find(scanner, modules, target, options);
+    CHECK(!found.isLimited);
+    std::vector<std::string> texts;
+    for (auto& chain : found.chains) {
+        texts.push_back(chain.toString());
+        CHECK(pointers::Chain::parse(texts.back()) == chain);
+    }
+    auto sorted = texts;
+    std::ranges::sort(sorted);
+    std::ranges::sort(expected);
+    CHECK(expected.size() > 20);
+    CHECK(sorted == expected);
+    if (found.chains.empty()) {
+        kill(pid, SIGKILL);
+        return;
+    }
+
+    // The best ones are kept if there are too many
+    options.maxChains = expected.size() / 2;
+    const auto limited = pointers::find(scanner, modules, target, options);
+    CHECK(limited.isLimited && !limited.chains.empty() && limited.chains.size() <= options.maxChains);
+    for (size_t i = 0; i < limited.chains.size(); i++) CHECK(limited.chains[i] == found.chains[i]);
+
+    auto all = pointers::check(scanner, modules, found.chains, sizeof(Pointer), [&](uintptr_t at) { return at == target; });
+    CHECK(all.size() == found.chains.size());
+    // Break one pointer that is used
+    const auto& first = found.chains.front();
+    const auto& module = modules[first.module == "b.dll"].region;
+    slots[(module.start + first.offset - base) / sizeof(Pointer)] = 0;
+    all = pointers::check(scanner, modules, found.chains, sizeof(Pointer), [&](uintptr_t at) { return at == target; });
+    const auto broken = std::ranges::count_if(found.chains, [&](auto& chain) { return chain.module == first.module && chain.offset == first.offset; });
+    CHECK(all.size() == found.chains.size() - broken);
+
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+    munmap(memory, size);
+}
+
+TEST(finding_pointers) { for (unsigned seed : {1, 2, 3}) checkPointers<uint64_t>(0, seed); }
+#ifdef MAP_32BIT
+TEST(finding_32_bit_pointers) { for (unsigned seed : {1, 2, 3}) checkPointers<uint32_t>(MAP_32BIT, seed); }
+#endif
+
 TEST(attach_explains_that_something_else_is_attached)
 {
     Counter counter;

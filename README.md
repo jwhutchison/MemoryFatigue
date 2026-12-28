@@ -48,6 +48,9 @@ When invoking the command you can specify the following:
   - `--patch` - Write the specified hex bytes or [value](#values) (see warning)
   - `--scan` - Search all writable memory for hex bytes, a [value](#values), or a range (see below)
   - `--next` - Narrow down the results of a scan that was saved with `--results`, or go back a step with `--back`
+  - `--find-pointers` - Find pointers that lead to an `--absolute` address, so that it can be found again after a
+                       restart (see below)
+  - `--check-pointers` - Keep the ones that still lead to the right place
   - `--expect` - With `--patch`, only write if these bytes are there now (wildcards allowed)
   - `--apply` - Apply all of the patches in a [patch file](docs/patch-files.md), or none if any of them doesn't fit.
                 The process options are optional with it, and override the ones in the file
@@ -198,6 +201,31 @@ first and the last one, and they can be in any order:
 
 ```fatigue -s game.exe --scan int32:2462,14124,19726,16135 --within 64```
 
+### Finding pointers
+
+The address of a number usually changes when a game restarts. To find a way to it that always works, search for chains
+of pointers that start in one of the files of the game:
+
+```fatigue -s game.exe --find-pointers --absolute 0x733f0720 --results gold1```
+
+This can find millions of chains, and most of them only work by accident. Restart the game, and keep the ones that lead
+to the number that you see now. You don't have to scan for it again:
+
+```fatigue -s game.exe --check-pointers gold1 --expect int32:69 --results gold2```
+
+Repeat this with the new file, until only chains that work every time are left. The number should be something unusual,
+because 0 or 1 is almost everywhere. `--expect` can also be a range like `float:99.5..100.5`, and if you did scan for
+the number, `--absolute` with its new address is even better.
+
+The results look like `game.exe+0x3c5a8 0x10,0x48`. That is `--map game.exe --section loaded --address 0x3c5a8 --follow
+0x10,0x48`, or in a [patch file](docs/patch-files.md) `section = loaded`, `address = 0x3c5a8` and `follow = 0x10, 0x48` (and `map` for a dll).
+
+- The most likely chains are first: short ones, with small offsets, from files in the folder of the game
+- Prefer a chain that also works in another level, or after loading another save
+- An update of the game usually breaks them
+- If the right one isn't found, try a higher `--depth` (the most pointers in a chain, 6 by default) or `--max-offset`
+  (0x1000 by default). At most 2 million chains are saved, so a lower value can help too if there are more
+
 ### Elf sections and symbols
 
 These are read from the file on disk, because they usually aren't in memory. The file is compared with the process
@@ -220,7 +248,8 @@ Addresses are hex strings: `address` is absolute, `offset` and `matches` are rel
 100 matches or symbols are listed (or `--limit` for scans), but `matchCount` or `symbolCount` is the real number. `values`
 are numbers or strings; use a 64-bit type for numbers when parsing it. For scans, `matches` are objects with an absolute
 `address`, and a `module` and `offset` if it is in a file. If the results are saved, they also have the `value` as a
-string, and `step` is the number of steps in the file.
+string, and `step` is the number of steps in the file. For pointers, `chains` are objects with a `module`, `offset`,
+`follow` (numbers), and the absolute `address` they lead to, and `chainCount` is the real number.
 
 ```json
 {"process":{"pid":523340,"name":"sekiro.exe","cmdline":"..."},"action":"read","region":{"name":".text","start":"0x140001000","end":"0x142a00000"},"offset":"0x100","address":"0x140001100","size":2,"bytes":"A0A1","ok":true}
@@ -284,7 +313,7 @@ adds AddressSanitizer and UndefinedBehaviorSanitizer. The CLI tests need Python 
 ## TODO
 
 - Tools for other games (?)
-- Finding pointers to an address, so that it can be found again after a restart
+- Using Cheat Engine tables
 
 ## Credits
 

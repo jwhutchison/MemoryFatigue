@@ -100,6 +100,10 @@ struct options {
     std::string next;
     bool back = false;
     int within = 0; // 0 if not specified
+    bool findPointers = false;
+    std::string checkPointers;
+    int depth = 0;
+    int maxOffset = 0;
     int limit = 100;
     int align = 0; // 0 for the default
     std::string expect;
@@ -158,7 +162,11 @@ options parseArgs(int argc, char* args[])
         TCLAP::ValueArg<std::string> nextArg("", "next", "Only keep the results that are now: a value or min..max, changed, unchanged, increased, or decreased", false, "", "string", cmd);
         TCLAP::SwitchArg backArg("", "back", "Go back to the results before the last --next", cmd);
         TCLAP::ValueArg<std::string> withinArg("", "within", "Search for several values that are at most this many bytes apart, e.g. --scan int32:10,20,30 --within 64", false, "", "int", cmd);
-        TCLAP::ValueArg<int> limitArg("", "limit", "Most results to show for scan and next (default 100)", false, 100, "int", cmd);
+        TCLAP::SwitchArg findPointersArg("", "find-pointers", "Find chains of pointers that lead to an absolute address, to find it again after a restart", cmd);
+        TCLAP::ValueArg<std::string> checkPointersArg("", "check-pointers", "Follow the chains in a file from --find-pointers, and keep the ones that lead to the value of --expect, or to an absolute address", false, "", "file", cmd);
+        TCLAP::ValueArg<int> depthArg("", "depth", "Most pointers in a chain for find-pointers (default 6)", false, 6, "int", cmd);
+        TCLAP::ValueArg<std::string> maxOffsetArg("", "max-offset", "Largest offset to add to a pointer for find-pointers (default 0x1000)", false, "0x1000", "int", cmd);
+        TCLAP::ValueArg<int> limitArg("", "limit", "Most results to show for scans and pointers (default 100)", false, 100, "int", cmd);
         TCLAP::ValueArg<int> alignArg("", "align", "Only scan addresses that are a multiple of this (default is the size of numbers, or 1)", false, 0, "int", cmd);
         TCLAP::ValueArg<std::string> expectArg("", "expect", "Only patch if these bytes are there now (wildcards allowed)", false, "", "string", cmd);
         TCLAP::ValueArg<std::string> patchArg("", "patch", "Patch to apply at offset, as hex or type:value (e.g. int32:1337)", false, "", "string", cmd);
@@ -203,7 +211,8 @@ options parseArgs(int argc, char* args[])
                 &pidArg, &cmdlineArg, &statusNameArg, &mapArg, &showMapsArg, &showSectionsArg, &showSymbolsArg,
                 &sectionArg, &addressArg, &absoluteArg, &patternArg, &symbolArg, &followArg, &readAsArg, &countArg,
                 &scanArg, &limitArg, &alignArg, &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &applyArg, &noUndoArg,
-                &resultsArg, &nextArg, &backArg, &withinArg
+                &resultsArg, &nextArg, &backArg, &withinArg,
+                &findPointersArg, &checkPointersArg, &depthArg, &maxOffsetArg
             }) {
                 require(!arg->isSet(), std::format("Undo can't be used with {}", arg->getName()));
             }
@@ -236,7 +245,8 @@ options parseArgs(int argc, char* args[])
             for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
                 &pidArg, &cmdlineArg, &statusNameArg, &mapArg, &showMapsArg, &showSectionsArg, &showSymbolsArg,
                 &sectionArg, &addressArg, &absoluteArg, &patternArg, &symbolArg, &followArg, &readAsArg, &countArg,
-                &scanArg, &alignArg, &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &applyArg
+                &scanArg, &alignArg, &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &applyArg,
+                &findPointersArg, &checkPointersArg, &depthArg, &maxOffsetArg
             }) {
                 require(!arg->isSet(), std::format("Next and back can't be used with {}", arg->getName()));
             }
@@ -259,7 +269,8 @@ options parseArgs(int argc, char* args[])
             for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
                 &showMapsArg, &showSectionsArg, &showSymbolsArg, &sectionArg, &addressArg, &absoluteArg, &patternArg,
                 &symbolArg, &followArg, &readAsArg, &countArg, &scanArg, &limitArg, &alignArg,
-                &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &resultsArg, &nextArg, &backArg, &withinArg
+                &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &resultsArg, &nextArg, &backArg, &withinArg,
+                &findPointersArg, &checkPointersArg, &depthArg, &maxOffsetArg
             }) {
                 require(!arg->isSet(), std::format("Apply can't be used with {}", arg->getName()));
             }
@@ -285,7 +296,8 @@ options parseArgs(int argc, char* args[])
         opts.pattern = string::trim(parseBytes("Pattern", patternArg.getValue()));
         opts.symbol = symbolArg.getValue();
         opts.match = matchArg.getValue();
-        opts.expect = parseBytes("Expect", expectArg.getValue());
+        // A range is only possible when nothing is written
+        opts.expect = checkPointersArg.isSet() ? expectArg.getValue() : parseBytes("Expect", expectArg.getValue());
         opts.patch = parseBytes("Patch", patchArg.getValue());
         opts.read = readArg.getValue();
 
@@ -323,10 +335,37 @@ options parseArgs(int argc, char* args[])
         }
         require(!countArg.isSet() || readAsArg.isSet(), "Count needs read-as");
 
+        opts.findPointers = findPointersArg.getValue();
+        opts.checkPointers = checkPointersArg.getValue();
+        const bool isPointers = findPointersArg.isSet() || checkPointersArg.isSet();
+        if (isPointers) {
+            require(findPointersArg.isSet() != checkPointersArg.isSet(), "Only one of find-pointers and check-pointers can be used");
+            for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
+                &mapArg, &showMapsArg, &showSectionsArg, &showSymbolsArg, &sectionArg, &addressArg, &patternArg, &symbolArg,
+                &followArg, &readAsArg, &countArg, &scanArg, &alignArg, &matchArg, &offsetArg, &readArg, &patchArg, &withinArg
+            }) {
+                require(!arg->isSet(), std::format("Find-pointers and check-pointers can't be used with {}", arg->getName()));
+            }
+            require(!findPointersArg.isSet() || (absoluteArg.isSet() && !expectArg.isSet()), "Find-pointers needs an absolute address");
+            require(!checkPointersArg.isSet() || !opts.checkPointers.empty(), "Check-pointers needs a file");
+            require(!checkPointersArg.isSet() || absoluteArg.isSet() || !opts.expect.empty(), "Check-pointers needs a value to expect, or an absolute address");
+        }
+        require(findPointersArg.isSet() || (!depthArg.isSet() && !maxOffsetArg.isSet()), "Depth and max-offset need find-pointers");
+        opts.depth = depthArg.getValue();
+        require(opts.depth >= 1 && opts.depth <= 10, "Depth must be a number from 1 to 10");
+        try {
+            const long long maxOffset = parseNumber(maxOffsetArg.getValue());
+            if (maxOffset < 0 || maxOffset > (1 << 20)) throw std::out_of_range("range");
+            opts.maxOffset = maxOffset;
+        } catch (const std::logic_error&) {
+            require(false, "Max-offset must be a number from 0 to 1048576 (decimal or 0x hex)");
+        }
+
         opts.scan = scanArg.getValue();
         opts.align = alignArg.getValue();
         require(!scanArg.isSet() || !opts.scan.empty(), "Scan needs something to search for");
-        require(scanArg.isSet() || (!limitArg.isSet() && !alignArg.isSet() && !resultsArg.isSet() && !withinArg.isSet()), "Limit, align, results and within need scan");
+        require(scanArg.isSet() || isPointers || (!limitArg.isSet() && !resultsArg.isSet()), "Limit and results need a scan, or pointers to find or check");
+        require(scanArg.isSet() || (!alignArg.isSet() && !withinArg.isSet()), "Align and within need scan");
         require(!scanArg.isSet() || (!mapArg.isSet() && !sectionArg.isSet()), "Scan always searches everything, map and section can't be used");
         require(!alignArg.isSet() || (opts.align > 0 && opts.align <= 4096 && (opts.align & (opts.align - 1)) == 0), "Align must be a power of 2, up to 4096");
 
@@ -349,8 +388,8 @@ options parseArgs(int argc, char* args[])
         require(!patternArg.isSet() || hex::isValid(opts.pattern), "Pattern must be a valid hex string (wildcards allowed)");
         require(!opts.pattern.starts_with('?'), "Pattern can't start with a wildcard");
         require(!patchArg.isSet() || hex::isValid(opts.patch, true), "Patch must be a valid hex string");
-        require(!expectArg.isSet() || hex::isValid(opts.expect), "Expect must be a valid hex string (wildcards allowed)");
-        require(!expectArg.isSet() || patchArg.isSet(), "Expect can only be used with patch");
+        require(!expectArg.isSet() || isPointers || hex::isValid(opts.expect), "Expect must be a valid hex string (wildcards allowed)");
+        require(!expectArg.isSet() || isPointers || patchArg.isSet(), "Expect can only be used with patch and check-pointers");
         require(!matchArg.isSet() || ((patternArg.isSet() || symbolArg.isSet()) && opts.match >= 1), "Match must be at least 1, and needs a pattern or symbol");
 
         // Some options require verbose to make any sense
@@ -560,7 +599,7 @@ void showMaps(const options& opts, pid_t pid, json::Object& result)
 
 /** Describe an address relative to the file it is in, because that is the same every time a program runs */
 class Modules {
-    std::vector<Region> m_modules;
+    std::vector<pointers::Module> m_modules;
 public:
     /** Has to be created while attached */
     explicit Modules(pid_t pid)
@@ -568,6 +607,8 @@ public:
         // Broken or 32-bit files are not interesting here
         const log::LogLevel level = log::getLogLevel();
         log::setLogLevel(log::LogLevel::Quiet);
+        const std::string program = proc::findMainMap(pid).name;
+        const std::string folder = program.substr(0, program.rfind('/') + 1);
         for (auto& map : proc::getMaps(pid)) {
             if (!map.isFile() || map.offset != 0 || map.name.starts_with("/dev/")) continue;
             try {
@@ -575,7 +616,9 @@ public:
                 if (pe::isValidPE(map)) region = pe::PeMap(map).getImage();
                 else if (elf::isValidElf(map)) region = elf::ElfMap(map).getLoadedRegion();
                 region.name = map.name.substr(map.name.rfind('/') + 1);
-                if (region.isValid()) m_modules.push_back(region);
+                // Something else can open a file that is already loaded. The first one is what --map finds too
+                const bool isNew = std::ranges::none_of(m_modules, [&](auto& module) { return module.region.name == region.name; });
+                if (region.isValid() && isNew) m_modules.push_back({region, !folder.empty() && map.name.starts_with(folder)});
             } catch (const std::exception&) {}
         }
         log::setLogLevel(level);
@@ -583,9 +626,11 @@ public:
 
     const Region* find(uint64_t address) const
     {
-        for (auto& module : m_modules) if (module.contains(address)) return &module;
+        for (auto& module : m_modules) if (module.region.contains(address)) return &module.region;
         return nullptr;
     }
+
+    const std::vector<pointers::Module>& all() const { return m_modules; }
 };
 
 struct Target {
@@ -1249,6 +1294,108 @@ void runNext(const options& opts, json::Object& result)
     showResults(opts, results, scanner, modules, result);
 }
 
+/** Show chains of pointers and save them, if there is a file for it */
+void showPointers(const options& opts, const Target& target, const std::vector<pointers::Followed>& found, size_t pointerSize, json::Object& result)
+{
+    json::Array chains;
+    for (size_t i = 0; i < found.size() && i < static_cast<size_t>(opts.limit); i++) {
+        const auto& [chain, address] = found[i];
+        json::Array offsets;
+        for (const int64_t offset : chain.follow) offsets.addNumber(std::to_string(offset));
+        chains.add(json::Object()
+            .add("module", chain.module)
+            .add("offset", toHexAddress(chain.offset))
+            .add("follow", offsets)
+            .add("address", toHexAddress(address)));
+        if (!opts.json) std::cout << std::format("{:#x} {}", address, chain.toString()) << std::endl;
+    }
+    result.add("chainCount", int64_t(found.size())).add("chains", chains);
+    if (found.size() > static_cast<size_t>(opts.limit)) logInfo(std::format("Showing the first {}, use --limit for more", opts.limit));
+
+    if (!opts.results.empty()) {
+        pointers::File file{pointerSize, {}};
+        for (auto& one : found) file.chains.push_back(one.chain);
+        file.save(opts.results);
+        result.add("results", opts.results);
+    }
+
+    const pointers::Chain& first = found.front().chain;
+    const std::string text = first.toString();
+    logInfo(std::format("\nTo use the first one: fatigue -s '{}' --map '{}' --section loaded --address {:#x} --follow {}",
+        target.statusName, first.module, first.offset, text.substr(text.rfind(' ') + 1)));
+}
+
+void runPointers(const options& opts, const Target& target, json::Object& result)
+{
+    result.add("action", opts.findPointers ? "find-pointers" : "check-pointers");
+
+    pointers::File file;
+    std::optional<scan::Query> expected;
+    if (!opts.findPointers) {
+        file = pointers::File::load(opts.checkPointers);
+        try {
+            if (!opts.expect.empty()) expected = scan::Query::parse(opts.expect);
+            if (expected && expected->any) throw std::invalid_argument("needs a value");
+        } catch (const std::invalid_argument& e) {
+            throw CliError(ExitCode::Usage, std::format("Expect: {}", e.what()));
+        }
+    }
+    // Finding pointers can take a while, so don't wait until the end to say this
+    if (!opts.results.empty() && std::filesystem::exists(opts.results))
+        throw CliError(ExitCode::Error, std::format("{} already exists", opts.results));
+
+    attachToTarget(opts, target);
+    const scan::Scanner scanner(target.pid);
+    const Modules modules(target.pid);
+    proc::Map map = proc::findMainMap(target.pid, target.processName);
+    const size_t pointerSize = map.isValid() && pe::isValidPE(map) ? openPe(map).pointerSize() : sizeof(uint64_t);
+    proc::detach(target.pid);
+
+    if (opts.findPointers) {
+        if (const Region* module = modules.find(*opts.absolute)) {
+            throw CliError(ExitCode::Error, std::format("{:#x} doesn't need pointers, it is always at {}+{:#x} (--map '{}' --section loaded --address {:#x})",
+                *opts.absolute, module->name, *opts.absolute - module->start, module->name, *opts.absolute - module->start));
+        }
+        if (std::ranges::none_of(scanner.maps(), [&](auto& one) { return one.contains(*opts.absolute); }))
+            throw CliError(ExitCode::Memory, std::format("{:#x} is not in writable memory of the process", *opts.absolute));
+
+        pointers::Options options;
+        options.depth = opts.depth;
+        options.maxOffset = opts.maxOffset;
+        options.pointerSize = pointerSize;
+        pointers::Found found = pointers::find(scanner, modules.all(), *opts.absolute, options);
+        result.add("pointerCount", int64_t(found.pointerCount)).add("limited", found.isLimited);
+        const size_t count = found.chains.size();
+        // The process is running, so some can be gone already
+        const auto working = pointers::check(scanner, modules.all(), found.chains, pointerSize, [&](uintptr_t address) { return address == *opts.absolute; });
+        if (working.empty()) {
+            result.add("chainCount", int64_t(0));
+            throw CliError(ExitCode::NotFound, "No chains found, try a higher --depth or --max-offset");
+        }
+        showPointers(opts, target, working, pointerSize, result);
+        logInfo(std::format("Found {} chain(s) in {} pointers", working.size(), found.pointerCount));
+        if (count > working.size()) logInfo(std::format("Left out {} that changed during the search", count - working.size()));
+        if (found.isLimited) logInfo("There are more, but those are less likely to be right");
+        return;
+    }
+
+    if (file.pointerSize != pointerSize) throw CliError(ExitCode::Error, "The chains are from a program with a different pointer size");
+    const auto kept = pointers::check(scanner, modules.all(), file.chains, pointerSize, [&](uintptr_t address) {
+        if (opts.absolute && address != *opts.absolute) return false;
+        if (!expected) return true;
+        std::vector<uint8_t> data(expected->size());
+        if (scanner.readAt(address, data.data(), data.size()) != data.size()) return false;
+        return expected->matches(data);
+    });
+    result.add("checkedCount", int64_t(file.chains.size()));
+    if (kept.empty()) {
+        result.add("chainCount", int64_t(0));
+        throw CliError(ExitCode::NotFound, std::format("None of the {} chain(s) lead there", file.chains.size()));
+    }
+    showPointers(opts, target, kept, pointerSize, result);
+    logInfo(std::format("Kept {} of {} chain(s)", kept.size(), file.chains.size()));
+}
+
 void run(const options& opts, json::Object& result)
 {
     if (opts.ptrace) logInfo("Using PTRACE for memory access");
@@ -1262,6 +1409,7 @@ void run(const options& opts, json::Object& result)
 
     if (!opts.showMaps.empty()) return showMaps(opts, target.pid, result);
     if (!opts.scan.empty()) return runScan(opts, target, result);
+    if (opts.findPointers || !opts.checkPointers.empty()) return runPointers(opts, target, result);
     if (opts.showSections || !opts.showSymbols.empty()) {
         attachToTarget(opts, target);
         return opts.showSections ? showSections(opts, target, result) : showSymbols(opts, target, result);

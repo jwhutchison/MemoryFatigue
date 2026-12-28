@@ -14,3 +14,4 @@
 #include "value.hpp"
 #include "scan.hpp"
 #include "ScanResults.hpp"
+#include "pointers.hpp"
