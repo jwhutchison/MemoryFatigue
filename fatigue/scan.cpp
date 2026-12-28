@@ -6,11 +6,9 @@
 #include <stdexcept>
 #include <thread>
 #include <unistd.h>
-#include "scan.hpp"
+#include "scan_internal.hpp"
 
 namespace fatigue::scan {
-    static const size_t CHUNK_SIZE = 4 * 1024 * 1024;
-
     struct Scanner::Files {
         int mem{-1};
         int pagemap{-1};
@@ -30,28 +28,15 @@ namespace fatigue::scan {
         bool skipUnused;
     };
 
-    /** Call a function with a value of a number type */
-    template <typename Function>
-    static void withNumberType(value::Type type, Function function)
-    {
-        switch (type) {
-            case value::Type::Int8: return function(int8_t{});
-            case value::Type::Int16: return function(int16_t{});
-            case value::Type::Int32: return function(int32_t{});
-            case value::Type::Int64: return function(int64_t{});
-            case value::Type::UInt8: return function(uint8_t{});
-            case value::Type::UInt16: return function(uint16_t{});
-            case value::Type::UInt32: return function(uint32_t{});
-            case value::Type::UInt64: return function(uint64_t{});
-            case value::Type::Float: return function(float{});
-            case value::Type::Double: return function(double{});
-            case value::Type::Utf8: case value::Type::Utf16: return;
-        }
-    }
-
     Query Query::parse(std::string_view text)
     {
         Query query;
+        if (const auto any = value::parseType(text); any && !value::isString(*any)) {
+            query.type = any;
+            query.align = value::sizeOf(*any);
+            query.any = true;
+            return query;
+        }
         const size_t colon = text.find(':');
         const auto type = colon == std::string_view::npos ? std::nullopt : value::parseType(text.substr(0, colon));
 
@@ -93,50 +78,22 @@ namespace fatigue::scan {
         });
     }
 
-    /** Call add with the index of every number from min to max */
-    template <typename T, typename Add>
-    static void findNumbers(const uint8_t* data, size_t starts, size_t align, const Query& query, Add add)
+    size_t Scanner::readAt(uintptr_t address, void* data, size_t length) const
     {
-        T min, max;
-        memcpy(&min, query.min.data(), sizeof(T));
-        memcpy(&max, query.max.data(), sizeof(T));
-        auto matches = [&](size_t i) {
-            T number;
-            memcpy(&number, data + i, sizeof(T));
-            return (number >= min) & (number <= max);
-        };
-
-        // Most blocks have no matches at all, and checking for that can be vectorized
-        const size_t block = 256 * align;
-        size_t i = 0;
-        for (; i + block <= starts; i += block) {
-            unsigned any = 0;
-            for (size_t j = 0; j < 256; j++) any |= matches(i + j * align);
-            if (any) for (size_t j = 0; j < 256; j++) if (matches(i + j * align)) add(i + j * align);
+        size_t got = 0;
+        while (got < length) {
+            const ssize_t bytes = pread64(m_files->mem, static_cast<uint8_t*>(data) + got, length - got, address + got);
+            if (bytes < 0 && errno == EINTR) continue;
+            if (bytes <= 0) break;
+            got += bytes;
         }
-        for (; i < starts; i += align) if (matches(i)) add(i);
+        return got;
     }
 
-    /** Call add with the index of every match that begins before starts. Data must be long enough for the last one */
-    template <typename Add>
-    static void findMatches(const uint8_t* data, size_t starts, const Query& query, Add add)
+    uint64_t Scanner::read(size_t size, const Visitor& visit) const
     {
-        const size_t align = query.align;
-        if (!query.type) {
-            const auto& pattern = query.pattern;
-            for (uintptr_t match : search::search(data, starts + query.size() - 1, pattern)) if (match % align == 0) add(match);
-            return;
-        }
-        withNumberType(*query.type, [&]<typename T>(T) { findNumbers<T>(data, starts, align, query, add); });
-    }
-
-    Result Scanner::scan(const Query& query, size_t limit) const
-    {
-        const size_t size = query.size();
         const size_t pageSize = sysconf(_SC_PAGESIZE);
         if (size == 0 || size > CHUNK_SIZE) throw std::invalid_argument("Nothing to scan for, or too long");
-        // Every page starts at a multiple of align, so that an index in a chunk has the same alignment as its address
-        if (query.align == 0 || pageSize % query.align != 0) throw std::invalid_argument("Alignment must be a power of 2, up to the size of a page");
 
         std::vector<Chunk> chunks;
         for (auto& map : m_maps) {
@@ -149,90 +106,67 @@ namespace fatigue::scan {
             }
         }
 
-        Result result;
-        std::mutex mutex;
-        std::exception_ptr error;
-        std::atomic<size_t> next{0};
+        std::atomic<uint64_t> scanned{0};
+        parallel(chunks.size(), [&] {
+            return [&, buffer = std::vector<uint8_t>(CHUNK_SIZE + size), pages = std::vector<uint64_t>(CHUNK_SIZE / pageSize)](size_t index) mutable {
+                const Chunk& chunk = chunks[index];
 
-        auto work = [&] {
-            std::vector<uint8_t> buffer(CHUNK_SIZE + size);
-            std::vector<uint64_t> pages(CHUNK_SIZE / pageSize);
-            std::vector<uintptr_t> addresses;
-            uint64_t count = 0, scanned = 0;
-
-            // Scan for matches that begin in part of a chunk
-            auto scanPart = [&](uintptr_t start, uintptr_t end, uintptr_t mapEnd) {
-                const size_t firstAddress = addresses.size();
-                while (start < end) {
-                    const size_t want = std::min<uintptr_t>(end + size - 1, mapEnd) - start;
-                    size_t got = 0;
-                    while (got < want) {
-                        const ssize_t bytes = pread64(m_files->mem, buffer.data() + got, want - got, start + got);
-                        if (bytes < 0 && errno == EINTR) continue;
-                        if (bytes <= 0) break;
-                        got += bytes;
+                // Values can begin in this part, and continue after it
+                auto readPart = [&](uintptr_t start, uintptr_t end) {
+                    while (start < end) {
+                        const size_t want = std::min<uintptr_t>(end + size - 1, chunk.mapEnd) - start;
+                        const size_t got = readAt(start, buffer.data(), want);
+                        if (got >= size) visit(buffer.data(), std::min<size_t>(got - size + 1, end - start), start);
+                        scanned += std::min<size_t>(got, end - start);
+                        if (got == want) break;
+                        start = (start + got) / pageSize * pageSize + pageSize; // not readable, continue after it
                     }
-                    if (got >= size) {
-                        const size_t starts = std::min<size_t>(got - size + 1, end - start);
-                        findMatches(buffer.data(), starts, query, [&](size_t i) {
-                            count++;
-                            // Chunks are not done in order, so keep enough of each for any order
-                            if (addresses.size() - firstAddress < limit) addresses.push_back(start + i);
-                        });
-                    }
-                    scanned += std::min<size_t>(got, end - start);
-                    if (got == want) break;
-                    start = (start + got) / pageSize * pageSize + pageSize; // not readable, continue after it
-                }
-            };
+                };
 
-            for (size_t i; (i = next++) < chunks.size();) {
-                const Chunk& chunk = chunks[i];
                 const size_t pageCount = (chunk.end - chunk.start) / pageSize;
                 const ssize_t pagesSize = pageCount * sizeof(uint64_t);
                 if (!chunk.skipUnused || pread64(m_files->pagemap, pages.data(), pagesSize, chunk.start / pageSize * sizeof(uint64_t)) != pagesSize) {
-                    scanPart(chunk.start, chunk.end, chunk.mapEnd);
-                } else {
-                    auto isUsed = [&](size_t page) { return pages[page] >> 62 != 0; }; // present or swapped
-                    for (size_t page = 0; page < pageCount;) {
-                        if (!isUsed(page)) { page++; continue; }
-                        size_t last = page;
-                        while (last < pageCount && isUsed(last)) last++;
-                        scanPart(chunk.start + page * pageSize, chunk.start + last * pageSize, chunk.mapEnd);
-                        page = last;
-                    }
+                    return readPart(chunk.start, chunk.end);
                 }
+                auto isUsed = [&](size_t page) { return pages[page] >> 62 != 0; }; // present or swapped
+                for (size_t page = 0; page < pageCount;) {
+                    if (!isUsed(page)) { page++; continue; }
+                    size_t last = page;
+                    while (last < pageCount && isUsed(last)) last++;
+                    readPart(chunk.start + page * pageSize, chunk.start + last * pageSize);
+                    page = last;
+                }
+            };
+        });
+        return scanned;
+    }
 
-                // Don't let every chunk add up to a lot of memory
-                if (addresses.size() > limit * 4) {
-                    std::nth_element(addresses.begin(), addresses.begin() + limit, addresses.end());
-                    addresses.resize(limit);
-                }
-            }
+    Result Scanner::scan(const Query& query, size_t limit) const
+    {
+        // Every page starts at a multiple of align, so that an index has the same alignment as its address
+        if (query.align == 0 || sysconf(_SC_PAGESIZE) % query.align != 0) throw std::invalid_argument("Alignment must be a power of 2, up to the size of a page");
+
+        Result result;
+        std::mutex mutex;
+        result.scanned = read(query.size(), [&](const uint8_t* data, size_t starts, uintptr_t address) {
+            std::vector<uintptr_t> addresses;
+            uint64_t count = 0;
+            findMatches(data, starts, query, [&](size_t i) {
+                count++;
+                if (addresses.size() < limit) addresses.push_back(address + i);
+            });
+            if (count == 0) return;
 
             std::lock_guard lock(mutex);
             result.count += count;
-            result.scanned += scanned;
-            result.addresses.insert(result.addresses.end(), addresses.begin(), addresses.end());
-        };
-
-        auto safeWork = [&] {
-            try {
-                work();
-            } catch (...) {
-                std::lock_guard lock(mutex);
-                error = std::current_exception();
+            auto& all = result.addresses;
+            all.insert(all.end(), addresses.begin(), addresses.end());
+            // These aren't in order, so keep the lowest, without letting them use a lot of memory
+            if (all.size() > limit * 4) {
+                std::nth_element(all.begin(), all.begin() + limit, all.end());
+                all.resize(limit);
             }
-        };
-
-        // Leave something for the process, it is still running
-        const size_t threadCount = std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 1, 8);
-        {
-            std::vector<std::jthread> threads;
-            for (size_t i = 1; i < std::min(threadCount, chunks.size()); i++) threads.emplace_back(safeWork);
-            safeWork();
-        }
-        if (error) std::rethrow_exception(error);
+        });
 
         std::sort(result.addresses.begin(), result.addresses.end());
         if (result.addresses.size() > limit) result.addresses.resize(limit);

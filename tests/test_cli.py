@@ -636,6 +636,121 @@ class Scan(CliTest):
                 self.scan(process, *args, code=USAGE)
 
 
+class Narrow(CliTest):
+    def setUp(self):
+        super().setUp()
+        # Without rseq, because the kernel stores the current CPU there, and that can change at any time
+        self.process = self.start(TARGET, GLIBC_TUNABLES="glibc.pthread.rseq=0")
+        self.address = self.json("-p", self.process.pid, "--symbol", "chain", "--follow", "0x10,0x20")["address"]
+        self.file = os.path.join(self.dir, "results")
+
+    def scan(self, *args, **options):
+        return self.json("-p", self.process.pid, "--results", self.file, "--scan", *args, **options)
+
+    def next(self, *args, **options):
+        return self.json("--results", self.file, "--next", *args, **options)
+
+    def write(self, value, at=0):
+        self.json("-p", self.process.pid, "--absolute", hex(int(self.address, 16) + at), "--patch", value, "--no-undo", "--yes")
+
+    def addresses(self, output):
+        return [match["address"] for match in output["matches"]]
+
+    def test_known_number(self):
+        self.assertIn(self.address, self.addresses(self.scan("int32:0x5CA1AB1E")))
+        self.write("int32:2462")
+        output = self.next("2462")
+        self.assertEqual((output["step"], output["matchCount"], output["matches"][0]["value"]), (2, 1, "2462"))
+        # A number that was read too early doesn't lose anything
+        output = self.next("2439", code=NOT_FOUND)
+        self.assertEqual((output["step"], output["matchCount"]), (2, 0))
+        self.assertEqual(self.addresses(self.next("int32:2400..2500")), [self.address])
+        self.write("int32:-5")
+        self.assertEqual(self.addresses(self.next("-5")), [self.address])
+
+    def test_unknown_number(self):
+        first = self.scan("int32")
+        self.assertGreater(first["matchCount"], 10000)
+        self.write("int32:0x5CA1AB1F")
+        self.assertIn(self.address, self.addresses(self.next("increased", "--limit", 1000000)))
+        self.assertIn(self.address, self.addresses(self.next("unchanged", "--limit", 1000000)))
+        self.write("int32:3")
+        self.assertEqual(self.addresses(self.next("decreased", "--limit", 1000000)), [self.address])
+        self.next("changed", code=NOT_FOUND)
+        self.write("int32:4")
+        self.assertEqual(self.next("changed")["matches"][0]["value"], "4")
+
+    def test_back(self):
+        first = self.scan("int32:0x5CA1AB1E")
+        size = os.path.getsize(self.file)
+        self.write("int32:1")
+        self.next("changed")
+        output = self.json("--results", self.file, "--back")
+        self.assertEqual((output["step"], output["matches"]), (1, first["matches"]))
+        self.assertEqual(os.path.getsize(self.file), size)
+        self.json("--results", self.file, "--back", code=1)
+        self.assertEqual(self.addresses(self.next("1")), [self.address])
+
+    def test_text(self):
+        address = hex(int(self.address, 16) + 8)
+        self.assertIn(address, self.addresses(self.scan("utf16:Za\u017c\u00f3")))
+        self.write("utf16:Hi", at=8)
+        self.assertEqual(self.addresses(self.next("changed")), [address])
+        self.assertEqual(self.addresses(self.next("48 00 69 ?? 7C 01 F3 00")), [address])
+        self.next("increased", code=USAGE)
+        self.next("11", code=USAGE)
+
+    def test_group(self):
+        speed = hex(int(self.address, 16) + 4)
+        self.write("int32:1001")
+        self.write("int32:1002", at=4)
+        args = ("int32:1002,1001", "--within", 4)
+        self.assertEqual(self.addresses(self.json("-p", self.process.pid, "--scan", *args)), [self.address, speed])
+        self.json("-p", self.process.pid, "--scan", "int32:1002,1001,1001", "--within", 4, code=NOT_FOUND)
+        self.json("-p", self.process.pid, "--scan", "int32:1002,1001", "--within", 3, code=NOT_FOUND)
+        self.assertEqual(self.addresses(self.scan(*args)), [self.address, speed])
+        self.write("int32:2001")
+        self.write("int32:2002", at=4)
+        self.assertEqual(self.addresses(self.next("2001,2002", "--within", "0x10")), [self.address, speed])
+        self.assertEqual(self.addresses(self.next("2002")), [speed])
+
+    def test_files(self):
+        self.scan("int32:0x5CA1AB1E")
+        self.assertEqual(os.stat(self.file).st_mode & 0o777, 0o600)
+        with open(self.file, "rb") as file:
+            data = file.read()
+        self.scan("int32:0x5CA1AB1E", code=1)  # it exists
+        with open(self.file, "rb") as file:
+            self.assertEqual(file.read(), data)
+        for bad in (b"", b"hello", data[:100], data[:-1], b"X" + data[1:]):
+            with open(self.file, "wb") as file:
+                file.write(bad)
+            self.next("changed", code=1)
+        with open(self.file, "wb") as file:
+            file.write(data)
+        self.process.kill()
+        self.process.wait()
+        self.next("changed", code=PROCESS_NOT_FOUND)
+        os.remove(self.file)
+
+    def test_nothing_found(self):
+        self.scan("int64:0x7E57ED0123456789", code=NOT_FOUND)
+        self.assertFalse(os.path.exists(self.file))
+
+    def test_invalid(self):
+        self.scan("int32:0x5CA1AB1E")
+        for condition in ("float:1", "int64:1", "bigger", "int32", "1..", "5..1", ""):
+            with self.subTest(condition=condition):
+                self.next(condition, code=USAGE)
+        self.next("1", "-p", self.process.pid, code=USAGE)
+        self.next("1", "--back", code=USAGE)
+        self.next("1,2", "--within", 0, code=USAGE)
+        self.next("1", "--within", 4, code=USAGE)
+        self.json("--next", "1", code=USAGE)
+        self.json("-p", self.process.pid, "--scan", "int32", code=USAGE)
+        self.json("-p", self.process.pid, "--results", self.file, code=USAGE)
+
+
 class Errors(CliTest):
     def test_missing_process(self):
         self.assertIn("does not exist", self.fatigue("-p", 999999999, "--address", 0, "--read", 1, code=PROCESS_NOT_FOUND))
