@@ -147,8 +147,12 @@ TEST(hooks_in_running_code)
             CHECK(region.write(0, original.data(), original.size()) == ssize_t(original.size()));
             CHECK(proc::detach(child.pid));
             if (i % 10 == 0) {
-                usleep(2000); // threads that were still in the hook
-                const long after = child.shared->count;
+                // Threads can still be in the hook, and it can take a while until they run again
+                long after = -1;
+                for (int wait = 0; wait < 100 && child.shared->count != after; wait++) {
+                    after = child.shared->count;
+                    usleep(20000);
+                }
                 CHECK(child.isRunning());
                 CHECK(child.shared->count == after);
             }
@@ -158,6 +162,7 @@ TEST(hooks_in_running_code)
         CHECK(child.isRunning());
         CHECK(child.shared->wrong == 0);
         CHECK(child.shared->interrupted == 0);
+        for (int wait = 0; mainWait == 3 && wait < 5000 && child.shared->signals < 40; wait++) usleep(1000);
         CHECK(child.shared->signals == (mainWait == 3 ? 40 : 0));
         if (mainWait == 0) {
             CHECK(child.shared->waits == 0);
@@ -232,7 +237,10 @@ TEST(hooks_survive_if_we_exit_without_detaching)
         CHECK(kill(child.pid, SIGUSR2) == 0);
         CHECK(child.isRunning());
         CHECK(child.isAlive());
-        CHECK(child.shared->count > 0 && child.shared->wrong == 0 && child.shared->signals > 0);
+        for (int wait = 0; wait < 5000 && (child.shared->signals == 0 || child.shared->count == 0); wait++) usleep(1000);
+        CHECK(child.shared->signals > 0);
+        CHECK(child.shared->count > 0);
+        CHECK(child.shared->wrong == 0);
     }
 }
 

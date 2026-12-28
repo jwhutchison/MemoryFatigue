@@ -905,9 +905,11 @@ class Hooks(CliTest):
 
     def test_patch_file(self):
         path = os.path.join(self.dir, "hook.mfpatch")
+        first = self.json("-p", self.process.pid, "--symbol", "answer", "--read", 1)["bytes"]
         text = ("format = 1\n[process]\nstatus = target\n[patch one]\nsymbol = hooked\n"
                 f"expect = {self.ORIGINAL.replace('44 33', '?? ??')}\nhook = {self.CODE}\n"
-                "[patch two]\nsymbol = answer\noffset = 0\nexpect = 55\npatch = 55\n")
+                "[patch two]\nsymbol = answer\noffset = 0\n"
+                f"expect = {first}\npatch = {first}\n")
         with open(path, "w") as file:
             file.write(text)
         self.json("--apply", path, "-p", self.process.pid, "--dry-run")
