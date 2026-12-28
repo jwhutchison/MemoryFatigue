@@ -39,6 +39,8 @@ jobs:
             if readelf -lW $file | grep -E 'INTERP|DYNAMIC'; then echo "$file is not static"; exit 1; fi
           done
           sha256sum fatigue sekiropatcher | tee SHA256SUMS
+      - name: Check that the release notes are for this version
+        run: test "$(head -1 RELEASE_NOTES.md)" = "# $(dist/fatigue --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')"
       - name: Run on old and unusual distributions
         run: |
           for image in centos:7 debian:9 alpine:latest; do
@@ -63,6 +65,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: tools
@@ -76,4 +79,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+        run: |
+          tail -n +2 RELEASE_NOTES.md > notes.md # without the title
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md

@@ -180,7 +180,7 @@ Basic library use:
 See `CMakeLists.txt` and `demo.cpp` for a good example. Use `-DFATIGUE_STATIC=ON` to build tools that run on any
 distribution.
 
-To make a release, change the version in `CMakeLists.txt`, and push a tag with the same version, like `v2.0.0`. CI
+To make a release, change the version in `CMakeLists.txt`, write `RELEASE_NOTES.md`, and push a tag with the same version, like `v2.0.0`. CI
 builds and tests the files, and adds them to a draft release.
 
 ## Testing

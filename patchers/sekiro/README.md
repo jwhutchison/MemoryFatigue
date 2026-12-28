@@ -1,5 +1,8 @@
 # Sekiro Patcher
 
+**Note:** the version in MemoryFatigue 2.0.0 has not been checked against the actual game. If it doesn't work, please open
+an issue and use the one from 1.4.1. This patcher is planned to move to a new repository.
+
 Patch Sekiro running in Steam on Linux to unlock FPS, enable widescreen, etc.
 
 To use, copy the executable somewhere convenient (like the game directory).
