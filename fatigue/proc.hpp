@@ -157,7 +157,8 @@ namespace fatigue::proc {
 
     /**
      * Attach to a process using ptrace, allowing read and write access to memory
-     * Should detach from the process when done, or it will be left suspended
+     * Stops every thread, so nothing can run half-written code. Detach when done; if this process exits first, the
+     * kernel detaches and resumes it. Only call ptrace, attach, and detach from a single thread.
      * You will need to be the owner of the process or have the CAP_SYS_PTRACE capability.
      * @param error: if provided, set to the reason for a failure instead of logging it
      */

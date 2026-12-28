@@ -1,7 +1,10 @@
+#include <atomic>
 #include <csignal>
 #include <elf.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include "fatigue.hpp"
 #include "test.hpp"
@@ -174,6 +177,101 @@ TEST(attach_rejects_invalid_pids)
     CHECK(!proc::attach(0));
     CHECK(!proc::attach(-1));
     CHECK(!proc::detach(0));
+}
+
+/** A process with several threads that all keep counting */
+class Counter {
+public:
+    static const int THREADS = 8;
+    struct Shared { std::atomic<long> loops, signals; };
+    Shared* shared;
+    pid_t pid;
+
+    Counter(bool spawning = false)
+    {
+        shared = static_cast<Shared*>(mmap(nullptr, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+        s_shared = shared;
+        pid = fork();
+        if (pid == 0) {
+            alarm(60);
+            prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY);
+            signal(SIGUSR1, [](int) { s_shared->signals++; });
+            auto loop = [this] { while (true) { shared->loops++; usleep(50); } };
+            for (int i = 0; i < THREADS; i++) std::thread(loop).detach();
+            // Threads that come and go while we are attaching
+            if (spawning) while (true) std::thread([this] { shared->loops++; usleep(200); }).detach();
+            loop();
+        }
+        while (shared->loops < 100) usleep(100);
+    }
+
+    ~Counter()
+    {
+        kill(pid, SIGKILL);
+        waitpid(pid, nullptr, 0);
+        munmap(shared, PAGE);
+    }
+
+    bool isRunning() const
+    {
+        long before = shared->loops;
+        usleep(20000);
+        return shared->loops != before;
+    }
+
+private:
+    inline static Shared* s_shared = nullptr;
+};
+
+TEST(attach_stops_every_thread)
+{
+    for (bool spawning : {false, true}) {
+        for (int i = 0; i < 5; i++) {
+            Counter counter(spawning);
+            CHECK(counter.isRunning());
+            CHECK(proc::attach(counter.pid));
+            CHECK(!counter.isRunning());
+            CHECK(proc::detach(counter.pid));
+            CHECK(counter.isRunning());
+            CHECK(!proc::detach(counter.pid));
+        }
+    }
+}
+
+TEST(process_resumes_if_we_exit_without_detaching)
+{
+    Counter counter;
+    pid_t tracer = fork();
+    if (tracer == 0) _exit(proc::attach(counter.pid) && !counter.isRunning() ? 0 : 1);
+    int status = -1;
+    waitpid(tracer, &status, 0);
+    CHECK(status == 0);
+    CHECK(counter.isRunning());
+}
+
+TEST(attach_does_not_lose_signals_or_leave_the_process_stopped)
+{
+    Counter counter;
+    for (int i = 1; i <= 100; i++) {
+        kill(counter.pid, SIGUSR1);
+        CHECK(proc::attach(counter.pid));
+        CHECK(proc::detach(counter.pid));
+        for (int wait = 0; counter.shared->signals < i && wait < 1000; wait++) usleep(100);
+        CHECK(counter.shared->signals == i);
+    }
+    CHECK(counter.isRunning());
+}
+
+TEST(attach_keeps_a_stopped_process_stopped)
+{
+    Counter counter;
+    kill(counter.pid, SIGSTOP);
+    while (counter.isRunning()) {}
+    CHECK(proc::attach(counter.pid));
+    CHECK(proc::detach(counter.pid));
+    CHECK(!counter.isRunning());
+    kill(counter.pid, SIGCONT);
+    CHECK(counter.isRunning());
 }
 
 TEST(elf_with_bogus_header_sizes)

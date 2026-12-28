@@ -335,49 +335,112 @@ namespace fatigue::proc {
         return scope > 0;
     }
 
+    /** Threads that are attached for each process, so that detach can resume all of them */
+    static std::map<pid_t, std::set<pid_t>> s_attached;
+
+    static std::set<pid_t> getThreads(pid_t pid)
+    {
+        std::set<pid_t> threads;
+        std::error_code error;
+        for (auto const& entry : std::filesystem::directory_iterator{std::format("/proc/{}/task", pid), error}) {
+            threads.insert(atoi(entry.path().filename().c_str()));
+        }
+        return threads;
+    }
+
+    /** Check if a thread has exited, but may still be listed */
+    static bool isDead(pid_t pid, pid_t tid)
+    {
+        std::ifstream file(std::format("/proc/{}/task/{}/stat", pid, tid));
+        std::string stat;
+        std::getline(file, stat, '\0');
+        const size_t nameEnd = stat.rfind(')');
+        if (nameEnd == std::string::npos || nameEnd + 2 >= stat.size()) return true;
+        const char state = stat[nameEnd + 2];
+        return state == 'Z' || state == 'X';
+    }
+
+    /** Attach to a single thread and wait for it to stop. On failure, returns false and sets errno (ESRCH if it exited) */
+    static bool attachThread(pid_t tid)
+    {
+        // Unlike PTRACE_ATTACH, this doesn't send SIGSTOP. A SIGSTOP that arrives after another signal would still
+        // be pending when we detach, and leave the process stopped
+        if (ptrace(PTRACE_SEIZE, tid, 0, 0) != 0) return false;
+        ptrace(PTRACE_INTERRUPT, tid, 0, 0); // only fails if the thread is exiting, and then waitpid says so
+
+        while (true) {
+            int status = 0;
+            if (waitpid(tid, &status, __WALL) < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (!WIFSTOPPED(status)) { // exited
+                errno = ESRCH;
+                return false;
+            }
+            if (status >> 16 == PTRACE_EVENT_STOP) return true;
+
+            // It was about to receive a signal. Let it, or the signal would be lost; our stop is still pending
+            if (ptrace(PTRACE_CONT, tid, 0, WSTOPSIG(status)) != 0) return false;
+        }
+    }
+
     bool attach(pid_t pid, std::string* reason)
     {
-        auto fail = [reason](const std::string& message) {
+        if (pid <= 0) return false;
+        if (s_attached.contains(pid)) return true;
+
+        std::set<pid_t> attached;
+        std::set<pid_t> exited;
+        auto fail = [&](const std::string& message) {
+            for (pid_t tid : attached) ptrace(PTRACE_DETACH, tid, 0, 0);
             if (reason) *reason = message;
             else logError(message);
             return false;
         };
 
-        if (pid <= 0) return false;
+        // Threads that aren't stopped yet can start new ones, so repeat until there is nothing left to attach to
+        // Start with the main thread, because its failure is the one worth reporting
+        std::set<pid_t> found{pid};
+        while (!found.empty()) {
+            for (pid_t tid : found) {
+                if (attachThread(tid)) {
+                    attached.insert(tid);
+                    continue;
+                }
 
-        // attach to the process, this will initiate a stop
-        if(ptrace(PTRACE_ATTACH, pid, 0, 0) != 0) {
-            const int error = errno;
-            return fail(std::format(
-                "Failed to attach to process {}: {}{}", pid, strerror(error),
-                error == EPERM && geteuid() != 0 && isPtraceRestricted()
-                    ? "\nkernel.yama.ptrace_scope restricts attaching; run as root or give this executable CAP_SYS_PTRACE"
-                    : ""
-            ));
+                const int error = errno;
+                // Threads can exit at any time, and attaching to one that is exiting fails with EPERM
+                if (tid != pid && (error == ESRCH || isDead(pid, tid))) {
+                    exited.insert(tid);
+                    continue;
+                }
+                return fail(std::format(
+                    "Failed to attach to process {}: {}{}", pid, strerror(error),
+                    error == EPERM && geteuid() != 0 && isPtraceRestricted()
+                        ? "\nkernel.yama.ptrace_scope restricts attaching; run as root or give this executable CAP_SYS_PTRACE"
+                        : ""
+                ));
+            }
+
+            found = getThreads(pid);
+            std::erase_if(found, [&](pid_t tid) { return attached.contains(tid) || exited.contains(tid); });
         }
 
-        // wait for the process to stop
-        int status = 0;
-        do {
-            if (waitpid(pid, &status, 0) < 0) {
-                if (errno == EINTR) continue;
-                return fail(std::format("Failed to wait for process {}: {}", pid, strerror(errno)));
-            }
-
-            if (WIFEXITED(status) || WIFSIGNALED(status)) {
-                return fail(std::format("Process {} exited while waiting for stop", pid));
-            }
-        } while (!WIFSTOPPED(status));
-
+        s_attached[pid] = attached;
         return true;
     }
 
     bool detach(pid_t pid)
     {
-        if (pid <= 0) return false;
+        auto it = s_attached.find(pid);
+        if (it == s_attached.end()) return false;
 
-        // detach from the process, this will resume the process
-        return ptrace(PTRACE_DETACH, pid, 0, 0) == 0;
+        // Resume every thread, even if one fails (e.g. because the process was killed)
+        bool ok = true;
+        for (pid_t tid : it->second) ok = ptrace(PTRACE_DETACH, tid, 0, 0) == 0 && ok;
+        s_attached.erase(it);
+        return ok;
     }
 
 } // namespace fatigue
