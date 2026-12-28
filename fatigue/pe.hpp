@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include "log.hpp"
 #include "proc.hpp"
@@ -35,9 +36,13 @@ namespace fatigue::pe {
 
     struct CoffOptionalHeader {
         uint16_t magic;
-        uint8_t ignored[104];
+        uint8_t ignored[54];
+        uint32_t imageSize; // same place in PE32 and PE32+
+        uint8_t ignored2[46];
         uint16_t rvaSizes;
     };
+
+    static_assert(offsetof(CoffOptionalHeader, imageSize) == 56);
 
     struct SectionHeader {
         char name[8];
@@ -79,6 +84,11 @@ namespace fatigue::pe {
         {
             return proc::Map::isValid() && isValidDos() && isValidCoff() && isValidOptional();
         }
+
+        /** Get the whole image, from the headers to the last section */
+        Region getImage() const { return Region(pid, start, start + m_optional.imageSize, "Image"); }
+        /** 32-bit programs have 4 byte pointers, even if Wine runs them in a 64-bit process */
+        size_t pointerSize() const { return m_optional.magic == PE32_MAGIC ? 4 : 8; }
 
         std::vector<Region> getSections();
         Region getSection(const std::string_view &name = ".text");

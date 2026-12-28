@@ -5,6 +5,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -20,6 +21,17 @@ extern "C" __attribute__((noinline)) int answer() { return 42; }
 namespace demo {
     __attribute__((noinline)) int add(int a, int b) { return a + b; }
 }
+
+// Pointers to follow: chain -> Node + 0x10 -> Node + 0x20 = value
+struct Node {
+    char padding[0x10];
+    Node* next;
+    char padding2[8];
+    int value;
+    float speed;
+    char16_t text[8];
+};
+extern "C" { Node* chain; }
 
 static volatile sig_atomic_t asked = 0;
 
@@ -42,6 +54,21 @@ int main(int argc, char* args[])
         address = base;
     }
 
+
+    chain = static_cast<Node*>(calloc(1, sizeof(Node)));
+    chain->next = static_cast<Node*>(calloc(1, sizeof(Node)));
+    chain->next->value = 0x5CA1AB1E;
+    chain->next->speed = 1234.5f;
+    memcpy(chain->next->text, u"Zażółć!", 16);
+
+    // Reserved but not used, like many runtimes do
+    mmap(nullptr, size_t(64) << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+
+    // Memory that 32-bit pointers can point to
+    if (getenv("LOW_MEMORY")) {
+        auto* low = static_cast<unsigned*>(mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0));
+        low[4] = 0x5CA1AB1F;
+    }
 
     // Block the signal except while waiting, so that it can't arrive between checking and waiting
     sigset_t blocked, waiting;

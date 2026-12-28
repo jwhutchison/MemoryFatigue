@@ -54,6 +54,16 @@ public:
 
 // Define and parse command line arguments
 
+/** Parse a hex string or type:value, and returns hex */
+std::string parseBytes(const std::string& name, const std::string& text)
+{
+    try {
+        return value::toHex(text);
+    } catch (const std::invalid_argument& e) {
+        throw CliError(ExitCode::Usage, std::format("{}: {}", name, e.what()));
+    }
+}
+
 /** Parse a decimal or hex (0x) number, throws if there is anything else in the string */
 long long parseNumber(const std::string& str)
 {
@@ -76,11 +86,18 @@ struct options {
 
     std::string section = ".text";
     long long address = -1;
+    std::optional<uint64_t> absolute;
     std::string pattern;
     std::string symbol;
     int offset = 0;
     int match = 0; // starts at 1, 0 if not specified
+    std::vector<int64_t> follow;
     int read = -1;
+    std::optional<value::Type> readAs;
+    int count = 1;
+    std::string scan;
+    int limit = 100;
+    int align = 0; // 0 for the default
     std::string expect;
     std::string patch;
     std::string undo;
@@ -119,17 +136,24 @@ options parseArgs(int argc, char* args[])
         TCLAP::ValueArg<std::string> showSymbolsArg("", "show-symbols", "List functions and variables of the map with names that contain this text (ELF only)", false, "", "string", cmd);
 
         // Location options
-        TCLAP::ValueArg<std::string> sectionArg("", "section", "Section name to search for pattern (default '.text'); 'loaded' for all sections of an ELF file", false, ".text", "string", cmd);
+        TCLAP::ValueArg<std::string> sectionArg("", "section", "Section name to search for pattern (default '.text'); 'loaded' for the whole file, including headers", false, ".text", "string", cmd);
         TCLAP::ValueArg<std::string> addressArg("", "address", "Address relative to the start of the section, decimal or 0x hex (skip pattern search)", false, "", "int", cmd);
         TCLAP::ValueArg<std::string> patternArg("", "pattern", "Pattern to search for in section", false, "", "string", cmd);
         TCLAP::ValueArg<std::string> symbolArg("", "symbol", "Function or variable to use as the location, optionally with an offset, e.g. 'main+0x10' (ELF only)", false, "", "string", cmd);
+        TCLAP::ValueArg<std::string> absoluteArg("", "absolute", "Absolute address in the memory of the process, decimal or 0x hex", false, "", "int", cmd);
+        TCLAP::ValueArg<std::string> followArg("", "follow", "Follow pointers from the location: read a pointer, add the first offset, and repeat for the others, e.g. '0x10,0x48'", false, "", "offsets", cmd);
         TCLAP::ValueArg<int> matchArg("", "match", "Which match to use if there is more than one for the pattern or symbol, starting at 1 (required to patch)", false, 0, "int", cmd);
         TCLAP::ValueArg<std::string> offsetArg("", "offset", "Offset from pattern or symbol to patch, decimal or 0x hex (default 0)", false, "0", "int", cmd);
 
         // Actions
         TCLAP::ValueArg<int> readArg("", "read", "Read and display a number of bytes at offset", false, -1, "int", cmd);
+        TCLAP::ValueArg<std::string> readAsArg("", "read-as", "Read and display values of a type: " + value::typeNames(), false, "", "type", cmd);
+        TCLAP::ValueArg<int> countArg("", "count", "Number of values for read-as (default 1), or the most characters for text (default 256)", false, 1, "int", cmd);
+        TCLAP::ValueArg<std::string> scanArg("", "scan", "Search all writable memory for a hex pattern, type:value, or type:min..max", false, "", "string", cmd);
+        TCLAP::ValueArg<int> limitArg("", "limit", "Most results to show for scan (default 100)", false, 100, "int", cmd);
+        TCLAP::ValueArg<int> alignArg("", "align", "Only scan addresses that are a multiple of this (default is the size of numbers, or 1)", false, 0, "int", cmd);
         TCLAP::ValueArg<std::string> expectArg("", "expect", "Only patch if these bytes are there now (wildcards allowed)", false, "", "string", cmd);
-        TCLAP::ValueArg<std::string> patchArg("", "patch", "Patch to apply at offset", false, "", "string", cmd);
+        TCLAP::ValueArg<std::string> patchArg("", "patch", "Patch to apply at offset, as hex or type:value (e.g. int32:1337)", false, "", "string", cmd);
         TCLAP::ValueArg<std::string> undoArg("", "undo", "Undo a patch, using the undo file that was saved for it", false, "", "file", cmd);
 
         TCLAP::ValueArg<std::string> applyArg("", "apply", "Apply all of the patches in a patch file", false, "", "file", cmd);
@@ -169,8 +193,8 @@ options parseArgs(int argc, char* args[])
             require(!opts.undo.empty(), "Undo needs a file");
             for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
                 &pidArg, &cmdlineArg, &statusNameArg, &mapArg, &showMapsArg, &showSectionsArg, &showSymbolsArg,
-                &sectionArg, &addressArg, &patternArg, &symbolArg,
-                &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &applyArg, &noUndoArg
+                &sectionArg, &addressArg, &absoluteArg, &patternArg, &symbolArg, &followArg, &readAsArg, &countArg,
+                &scanArg, &limitArg, &alignArg, &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &applyArg, &noUndoArg
             }) {
                 require(!arg->isSet(), std::format("Undo can't be used with {}", arg->getName()));
             }
@@ -191,7 +215,8 @@ options parseArgs(int argc, char* args[])
             require(!opts.apply.empty(), "Apply needs a file");
             require(processArgs <= 1, "Only one of PID, status, or cmdline can be specified");
             for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
-                &showMapsArg, &showSectionsArg, &showSymbolsArg, &sectionArg, &addressArg, &patternArg, &symbolArg,
+                &showMapsArg, &showSectionsArg, &showSymbolsArg, &sectionArg, &addressArg, &absoluteArg, &patternArg,
+                &symbolArg, &followArg, &readAsArg, &countArg, &scanArg, &limitArg, &alignArg,
                 &matchArg, &offsetArg, &readArg, &expectArg, &patchArg
             }) {
                 require(!arg->isSet(), std::format("Apply can't be used with {}", arg->getName()));
@@ -208,18 +233,18 @@ options parseArgs(int argc, char* args[])
         opts.showSymbols = string::toLower(showSymbolsArg.getValue());
         require(!showSymbolsArg.isSet() || !opts.showSymbols.empty(), "Show symbols needs some text to search for");
 
-        const int locations = patternArg.isSet() + addressArg.isSet() + symbolArg.isSet();
-        const int lists = showMapsArg.isSet() + showSectionsArg.isSet() + showSymbolsArg.isSet();
-        require(lists <= 1, "Only one list can be shown");
-        require(lists == 0 || locations == 0, "Lists can't be combined with a location");
+        const int locations = patternArg.isSet() + addressArg.isSet() + symbolArg.isSet() + absoluteArg.isSet();
+        const int lists = showMapsArg.isSet() + showSectionsArg.isSet() + showSymbolsArg.isSet() + scanArg.isSet();
+        require(lists <= 1, "Only one list or scan can be used");
+        require(lists == 0 || locations == 0, "Lists and scan can't be combined with a location");
 
         // Locate and Action opts
         opts.section = string::toLower(sectionArg.getValue());
-        opts.pattern = string::trim(patternArg.getValue());
+        opts.pattern = string::trim(parseBytes("Pattern", patternArg.getValue()));
         opts.symbol = symbolArg.getValue();
         opts.match = matchArg.getValue();
-        opts.expect = expectArg.getValue();
-        opts.patch = patchArg.getValue();
+        opts.expect = parseBytes("Expect", expectArg.getValue());
+        opts.patch = parseBytes("Patch", patchArg.getValue());
         opts.read = readArg.getValue();
 
         try {
@@ -230,6 +255,42 @@ options parseArgs(int argc, char* args[])
         }
 
         try {
+            if (absoluteArg.isSet()) {
+                const long long absolute = parseNumber(absoluteArg.getValue());
+                if (absolute <= 0) throw std::out_of_range("not positive");
+                opts.absolute = absolute;
+            }
+        } catch (const std::logic_error&) {
+            require(false, "Absolute address must be a positive number (decimal or 0x hex)");
+        }
+
+        try {
+            if (followArg.isSet()) opts.follow = value::parseOffsets(followArg.getValue());
+        } catch (const std::invalid_argument& e) {
+            require(false, std::format("Follow: {}", e.what()));
+        }
+        require(!followArg.isSet() || locations == 1, "Follow needs a pattern, symbol, address or absolute address");
+
+        if (readAsArg.isSet()) {
+            opts.readAs = value::parseType(readAsArg.getValue());
+            require(opts.readAs.has_value(), std::format("'{}' is not a type, use one of: {}", readAsArg.getValue(), value::typeNames()));
+            require(!readArg.isSet(), "Only one of read and read-as can be used");
+            opts.count = countArg.isSet() ? countArg.getValue() : value::isString(*opts.readAs) ? 256 : 1;
+            require(opts.count > 0 && opts.count <= (1 << 24), "Count must be at least 1, and at most 16777216");
+            opts.read = opts.count * static_cast<int>(value::sizeOf(*opts.readAs));
+        }
+        require(!countArg.isSet() || readAsArg.isSet(), "Count needs read-as");
+
+        opts.scan = scanArg.getValue();
+        opts.limit = limitArg.getValue();
+        opts.align = alignArg.getValue();
+        require(!scanArg.isSet() || !opts.scan.empty(), "Scan needs something to search for");
+        require(scanArg.isSet() || (!limitArg.isSet() && !alignArg.isSet()), "Limit and align need scan");
+        require(!scanArg.isSet() || (!mapArg.isSet() && !sectionArg.isSet()), "Scan always searches everything, map and section can't be used");
+        require(opts.limit > 0 && opts.limit <= 1000000, "Limit must be at least 1, and at most 1000000");
+        require(!alignArg.isSet() || (opts.align > 0 && opts.align <= 4096 && (opts.align & (opts.align - 1)) == 0), "Align must be a power of 2, up to 4096");
+
+        try {
             long long offset = parseNumber(offsetArg.getValue());
             if (offset != static_cast<int>(offset)) throw std::out_of_range("too large");
             opts.offset = offset;
@@ -237,12 +298,13 @@ options parseArgs(int argc, char* args[])
             require(false, "Offset must be a number (decimal or 0x hex)");
         }
 
-        require(!readArg.isSet() || opts.read > 0, "Read must be at least 1 byte");
-        require(locations <= 1, "Only one of pattern, symbol and address can be used");
+        require((!readArg.isSet() && !readAsArg.isSet()) || opts.read > 0, "Read must be at least 1 byte");
+        require(locations <= 1, "Only one of pattern, symbol, address and absolute can be used");
+        require(!absoluteArg.isSet() || (!sectionArg.isSet() && !offsetArg.isSet()), "Section and offset can't be used with absolute");
         require(!symbolArg.isSet() || !opts.symbol.empty(), "Symbol can't be empty");
         require(!symbolArg.isSet() || !sectionArg.isSet(), "Section can't be used with symbol");
-        require(!readArg.isSet() || !patchArg.isSet(), "Read and patch cannot both be used");
-        require(locations == 1 || (!readArg.isSet() && !patchArg.isSet()), "Read and patch need a pattern, symbol or address");
+        require(opts.read < 0 || !patchArg.isSet(), "Read and patch cannot both be used");
+        require(locations == 1 || (opts.read < 0 && !patchArg.isSet()), "Read and patch need a pattern, symbol or address");
         require(!patternArg.isSet() || !opts.section.empty(), "Section must be specified when using pattern");
         require(!patternArg.isSet() || hex::isValid(opts.pattern), "Pattern must be a valid hex string (wildcards allowed)");
         require(!opts.pattern.starts_with('?'), "Pattern can't start with a wildcard");
@@ -456,6 +518,36 @@ void showMaps(const options& opts, pid_t pid, json::Object& result)
     result.add("maps", maps);
 }
 
+/** Describe an address relative to the file it is in, because that is the same every time a program runs */
+class Modules {
+    std::vector<Region> m_modules;
+public:
+    /** Has to be created while attached */
+    explicit Modules(pid_t pid)
+    {
+        // Broken or 32-bit files are not interesting here
+        const log::LogLevel level = log::getLogLevel();
+        log::setLogLevel(log::LogLevel::Quiet);
+        for (auto& map : proc::getMaps(pid)) {
+            if (!map.isFile() || map.offset != 0 || map.name.starts_with("/dev/")) continue;
+            try {
+                Region region;
+                if (pe::isValidPE(map)) region = pe::PeMap(map).getImage();
+                else if (elf::isValidElf(map)) region = elf::ElfMap(map).getLoadedRegion();
+                region.name = map.name.substr(map.name.rfind('/') + 1);
+                if (region.isValid()) m_modules.push_back(region);
+            } catch (const std::exception&) {}
+        }
+        log::setLogLevel(level);
+    }
+
+    const Region* find(uint64_t address) const
+    {
+        for (auto& module : m_modules) if (module.contains(address)) return &module;
+        return nullptr;
+    }
+};
+
 struct Target {
     pid_t pid;
     std::string statusName;
@@ -507,7 +599,8 @@ Region findSection(const options& opts, const Target& target, bool& isElf)
         // Allow reading the process map directly (useful for checking headers)
         section = map;
     } else if (pe::isValidPE(map)) {
-        section = openPe(map).getSection(opts.section);
+        const pe::PeMap peMap = openPe(map);
+        section = opts.section == "loaded" ? peMap.getImage() : pe::PeMap(peMap).getSection(opts.section);
     } else if (elf::isValidElf(map)) {
         isElf = true;
         elf::ElfMap elfMap = openElf(map);
@@ -579,7 +672,7 @@ void showSymbols(const options& opts, const Target& target, json::Object& result
 }
 
 /** Find a symbol, with an optional offset like name+0x10 */
-Patch locateSymbol(const options& opts, const Target& target, bool& isElf, json::Object& result)
+Patch locateSymbol(const options& opts, const Target& target, bool unique, bool& isElf, json::Object& result)
 {
     proc::Map map = findMap(opts, target);
     const elf::ElfFile file = openElfFile(openElf(map));
@@ -614,7 +707,7 @@ Patch locateSymbol(const options& opts, const Target& target, bool& isElf, json:
     if (found.empty()) throw CliError(ExitCode::NotFound, std::format("Symbol '{}' not found, it may have been stripped (see --show-symbols)", name));
     if (opts.match > 0 && static_cast<size_t>(opts.match) > found.size())
         throw CliError(ExitCode::NotFound, std::format("There is no match {}, the symbol was found {} time(s)", opts.match, found.size()));
-    if (opts.match == 0 && found.size() > 1 && !opts.patch.empty())
+    if (opts.match == 0 && found.size() > 1 && unique)
         throw CliError(ExitCode::Ambiguous, std::format("There are {} symbols named '{}', not patching. Use --match to choose one", found.size(), name));
 
     const elf::Symbol& symbol = found[opts.match > 0 ? opts.match - 1 : 0];
@@ -627,8 +720,8 @@ Patch locateSymbol(const options& opts, const Target& target, bool& isElf, json:
     return Patch(section, static_cast<uintptr_t>(address), opts.patch);
 }
 
-/** Report where the pattern was found, and choose which match to use */
-void selectMatch(const options& opts, Patch& patch, json::Object& result)
+/** Report where the pattern was found, and choose which match to use. If unique, there must not be a choice */
+void selectMatch(const options& opts, Patch& patch, bool unique, json::Object& result)
 {
     const std::vector<uintptr_t> matches = patch.matches();
 
@@ -642,7 +735,7 @@ void selectMatch(const options& opts, Patch& patch, json::Object& result)
         if (static_cast<size_t>(opts.match) > matches.size())
             throw CliError(ExitCode::NotFound, std::format("There is no match {}, the pattern was found {} time(s)", opts.match, matches.size()));
         patch.select(opts.match - 1);
-    } else if (matches.size() > 1 && !opts.patch.empty()) {
+    } else if (matches.size() > 1 && unique) {
         throw CliError(ExitCode::Ambiguous, std::format(
             "The pattern was found {} times, not patching. Use a longer pattern, or --match to choose one", matches.size()));
     }
@@ -652,13 +745,36 @@ void runRead(const options& opts, const Patch& patch, json::Object& result)
 {
     // Use the patch address, so that offset applies to a pattern
     const uintptr_t address = patch.patchAddress();
-    const std::vector<uint8_t> data = readBytes(patch.region(), address, opts.read);
+    // Text usually ends long before the most characters that were asked for, so those don't have to exist
+    const bool isText = opts.readAs && value::isString(*opts.readAs);
+    const size_t size = isText && address < patch.region().size()
+        ? std::min<size_t>(opts.read, patch.region().size() - address)
+        : opts.read;
+    const std::vector<uint8_t> data = readBytes(patch.region(), address, size);
 
     result.add("size", int64_t(data.size())).add("bytes", hex::toHex(data.data(), data.size()));
-    logInfo(std::format(
-        "Read {} bytes in region {}\n{}",
-        data.size(), patch.region().toString(), hex::dump(data.data(), data.size(), address)
-    ));
+    if (opts.readAs) {
+        const size_t valueSize = value::sizeOf(*opts.readAs);
+        const uint64_t start = patch.region().start + address;
+        json::Array values;
+        if (isText) {
+            const std::string text = value::toText(*opts.readAs, data);
+            values.add(text);
+            logInfo(std::format("{:#x}: {}", start, text));
+        }
+        for (size_t i = 0; !isText && i + valueSize <= data.size(); i += valueSize) {
+            const std::string text = value::toText(*opts.readAs, {data.begin() + i, data.begin() + i + valueSize});
+            values.addNumber(text);
+            logInfo(std::format("{:#x}: {}", start + i, text));
+        }
+        result.add("values", values);
+        if (isText) return;
+    } else {
+        logInfo(std::format(
+            "Read {} bytes in region {}\n{}",
+            data.size(), patch.region().toString(), hex::dump(data.data(), data.size(), address)
+        ));
+    }
 
     if (data.size() != static_cast<size_t>(opts.read)) {
         throw CliError(ExitCode::Memory, std::format(
@@ -764,12 +880,50 @@ void attachToTarget(const options& opts, const Target& target)
     logInfo(std::format("Found and attached to {} ({})", target.processName, target.pid));
 }
 
-/** Find the section and location that the options describe */
-Patch locate(const options& opts, const Target& target, bool& isElf, json::Object& result)
+/** Create a patch for an absolute address, in whichever map contains it */
+Patch patchAt(uint64_t address, const Target& target, const std::string& bytes)
+{
+    for (const proc::Map& map : proc::getMaps(target.pid)) {
+        if (!map.contains(address)) continue;
+        Region region = map;
+        if (region.name.empty()) region.name = "[anonymous]";
+        return Patch(region, static_cast<uintptr_t>(address - map.start), bytes);
+    }
+    throw CliError(ExitCode::Memory, std::format("{:#x} is not in the memory of the process", address));
+}
+
+/** Follow a chain of pointers, the same way as Cheat Engine: read a pointer and add the offset, for each offset */
+uint64_t followPointers(const options& opts, uint64_t address, const Target& target, json::Object& result)
+{
+    proc::Map map = findMap(opts, target);
+    const size_t pointerSize = pe::isValidPE(map) ? openPe(map).pointerSize() : sizeof(uint64_t);
+
+    json::Array chain;
+    for (size_t i = 0; i < opts.follow.size(); i++) {
+        chain.add(toHexAddress(address));
+        uint64_t pointer = 0;
+        const bool ok = Region(target.pid, address, address + pointerSize).tryRead(0, &pointer, pointerSize) == static_cast<ssize_t>(pointerSize);
+        if (!ok || pointer == 0) {
+            result.add("pointers", chain);
+            throw CliError(ExitCode::Memory, std::format("Can't follow pointer {} at {:#x}, it {}", i + 1, address, ok ? "is null" : "is not readable"));
+        }
+        logInfo(std::format("Pointer {:#x} -> {:#x} {:+#x}", address, pointer, opts.follow[i]));
+        address = pointer + opts.follow[i];
+    }
+    result.add("pointers", chain);
+    return address;
+}
+
+/** Find the section and location that the options describe, before following pointers */
+Patch locateStart(const options& opts, const Target& target, bool unique, bool& isElf, json::Object& result)
 {
     Patch patch;
-    if (!opts.symbol.empty()) {
-        patch = locateSymbol(opts, target, isElf, result);
+    if (opts.absolute) {
+        proc::Map map = proc::findMainMap(target.pid, target.processName);
+        isElf = !pe::isValidPE(map);
+        patch = patchAt(*opts.absolute, target, opts.patch);
+    } else if (!opts.symbol.empty()) {
+        patch = locateSymbol(opts, target, unique, isElf, result);
     } else {
         const Region section = findSection(opts, target, isElf);
         if (opts.address >= 0) {
@@ -779,8 +933,25 @@ Patch locate(const options& opts, const Target& target, bool& isElf, json::Objec
             patch = Patch(section, opts.address, opts.patch);
         } else {
             patch = Patch(section, opts.pattern, opts.offset, opts.patch);
-            selectMatch(opts, patch, result);
+            selectMatch(opts, patch, unique, result);
         }
+    }
+    return patch;
+}
+
+/** Find the section and location that the options describe */
+Patch locate(const options& opts, const Target& target, bool& isElf, json::Object& result)
+{
+    const bool unique = !opts.patch.empty();
+    Patch patch;
+    if (opts.follow.empty()) {
+        patch = locateStart(opts, target, unique, isElf, result);
+    } else {
+        // The patch is for the end of the chain, not for the pointer at the start
+        options startOpts = opts;
+        startOpts.patch.clear();
+        const Patch start = locateStart(startOpts, target, unique, isElf, result);
+        patch = patchAt(followPointers(opts, start.region().start + start.patchAddress(), target, result), target, opts.patch);
     }
 
     const Region section = patch.region();
@@ -832,13 +1003,14 @@ void runApply(options opts, json::Object& result)
 
         options entryOpts = opts;
         if (!entry.section.empty()) entryOpts.section = string::toLower(entry.section);
-        entryOpts.pattern = entry.pattern;
+        entryOpts.pattern = value::toHex(entry.pattern);
+        if (!entry.follow.empty()) entryOpts.follow = value::parseOffsets(entry.follow);
         entryOpts.symbol = entry.symbol;
         entryOpts.address = entry.address ? static_cast<long long>(*entry.address) : -1;
         entryOpts.offset = entry.offset.value_or(0);
         entryOpts.match = entry.match.value_or(0);
-        entryOpts.expect = entry.expect;
-        entryOpts.patch = entry.patch;
+        entryOpts.expect = value::toHex(entry.expect);
+        entryOpts.patch = value::toHex(entry.patch);
 
         auto fail = [&](ExitCode code, const std::string& message) {
             results.add(entryResult);
@@ -872,6 +1044,48 @@ void runApply(options opts, json::Object& result)
     applyPatches(opts, patches, isElf, target.statusName, result);
 }
 
+void runScan(const options& opts, const Target& target, json::Object& result)
+{
+    result.add("action", "scan");
+
+    scan::Query query;
+    try {
+        query = scan::Query::parse(opts.scan);
+    } catch (const std::invalid_argument& e) {
+        throw CliError(ExitCode::Usage, std::format("Scan: {}", e.what()));
+    }
+    if (opts.align > 0) query.align = opts.align;
+
+    // Only attach to open everything, so that the process doesn't freeze during the scan
+    attachToTarget(opts, target);
+    const scan::Scanner scanner(target.pid);
+    const Modules modules(target.pid);
+    proc::detach(target.pid);
+
+    const scan::Result found = scanner.scan(query, opts.limit);
+
+    json::Array matches;
+    for (const uintptr_t address : found.addresses) {
+        std::string description;
+        json::Object match;
+        match.add("address", toHexAddress(address));
+        if (const Region* module = modules.find(address)) {
+            description = std::format("{}+{:#x}", module->name, address - module->start);
+            match.add("module", module->name).add("offset", toHexAddress(address - module->start));
+        } else {
+            for (auto& map : scanner.maps()) if (map.contains(address)) description = map.name;
+            if (!description.empty()) match.add("map", description);
+        }
+        matches.add(match);
+        if (!opts.json) std::cout << std::format("{:#x} {}", address, description) << std::endl;
+    }
+
+    logInfo(std::format("Found {} time(s) in {} MB of writable memory", found.count, found.scanned / 1000000));
+    if (found.count > found.addresses.size()) logInfo(std::format("Showing the first {}, use --limit for more", found.addresses.size()));
+    result.add("matchCount", int64_t(found.count)).add("matches", matches).add("scannedBytes", int64_t(found.scanned));
+    if (found.count == 0) throw CliError(ExitCode::NotFound, "Not found in writable memory");
+}
+
 void run(const options& opts, json::Object& result)
 {
     if (opts.ptrace) logInfo("Using PTRACE for memory access");
@@ -883,13 +1097,14 @@ void run(const options& opts, json::Object& result)
     const Target target = findProcess(opts, result);
 
     if (!opts.showMaps.empty()) return showMaps(opts, target.pid, result);
+    if (!opts.scan.empty()) return runScan(opts, target, result);
     if (opts.showSections || !opts.showSymbols.empty()) {
         attachToTarget(opts, target);
         return opts.showSections ? showSections(opts, target, result) : showSymbols(opts, target, result);
     }
 
     // If no location, then we're done
-    if (opts.address < 0 && opts.pattern.empty() && opts.symbol.empty()) {
+    if (opts.address < 0 && opts.pattern.empty() && opts.symbol.empty() && !opts.absolute) {
         result.add("action", "find-process");
         logInfo("No location specified, exiting");
         return;

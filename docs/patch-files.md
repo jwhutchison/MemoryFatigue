@@ -47,8 +47,12 @@ One for each change.
 | `pattern`, `symbol`, or `address` | Where to patch. Exactly one is required. `symbol` is a function or variable in an Elf file, like `--symbol`. `address` is relative to the start of the section |
 | `match` | Which match to use, starting at 1. Without it, there must be exactly one |
 | `offset` | Offset from the pattern or symbol, can be negative |
+| `follow` | Pointers to follow from there, as a list of offsets like `0x10, 0x48`. Same as `--follow` |
 | `expect` | Bytes that must be there now, wildcards allowed. Recommended |
 | `patch` | Bytes to write. Required |
+
+`pattern`, `expect` and `patch` can also be a value with a type, like `int32:1337` or `float:0.5`. The types are listed in
+the [README](../README.md#values).
 
 ## Undo files
 
@@ -64,5 +68,5 @@ An undo file is for one exact process, so it uses different settings that can't 
 ## Not possible yet
 
 - Values chosen by the user, like an FPS limit or resolution
-- Following a pointer or a relative offset in the code, like the Sekiro speed fix does
+- Following a relative offset in the code, like the Sekiro speed fix does
 - Alternatives for different versions of a game

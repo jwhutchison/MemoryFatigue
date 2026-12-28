@@ -41,10 +41,13 @@ namespace fatigue {
             std::optional<int64_t> offset;
             std::optional<uint64_t> address;
 
+            /** Pointers to follow from the location, as a list of offsets */
+            std::string follow;
+
             /** Location by absolute address, only allowed for an exact process */
             std::optional<uint64_t> absolute;
 
-            /** Bytes that must be there before patching (wildcards allowed) */
+            /** Bytes that must be there before patching (wildcards allowed). All bytes can also be type:value */
             std::string expect;
             /** Bytes to write */
             std::string patch;

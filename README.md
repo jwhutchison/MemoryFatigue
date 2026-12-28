@@ -30,17 +30,23 @@ When invoking the command you can specify the following:
 - Address & Pattern
   - `--section` - Memory section to use, usually '.text' or '.data' (defaults to '.text')
                   Note: 'map' or 'header' can be used here _for read only_ to read the process headers.
-                  For Elf files, 'loaded' is everything from the first to the last section
+                  'loaded' is the whole file as it is in memory, so that addresses like `game.dll+0x123` can be used
+                  as `--map game.dll --section loaded --address 0x123`
   - `--address` - Use this exact address, relative to the start of the section (cannot be combined with pattern).
                   Decimal or hex (`0x73cece`)
   - `--pattern` - Search for a given memory pattern in the section (see examples)
   - `--symbol` - Use a function or variable by name, optionally with an offset, e.g. `main+0x10` (Elf only)
+  - `--absolute` - Use this exact address in the memory of the process. It is usually different every time
+  - `--follow` - Follow pointers from the location, e.g. `0x10,0x48` (see below)
   - `--offset` - Offset in bytes from the pattern or symbol to read or patch, can be negative
   - `--match` - Which match to use if the pattern or symbol is found more than once, starting at 1. Without it, a patch is
                 refused if there is more than one match
 - Actions (may choose one)
   - `--read` - Read and display this many bytes
-  - `--patch` - Write the specified hex bytes (see warning)
+  - `--read-as` - Read and display a [value](#values), e.g. `float`. Use `--count` for more than one, or for the most
+                  characters of text
+  - `--patch` - Write the specified hex bytes or [value](#values) (see warning)
+  - `--scan` - Search all writable memory for hex bytes, a [value](#values), or a range (see below)
   - `--expect` - With `--patch`, only write if these bytes are there now (wildcards allowed)
   - `--apply` - Apply all of the patches in a [patch file](docs/patch-files.md), or none if any of them doesn't fit.
                 The process options are optional with it, and override the ones in the file
@@ -114,6 +120,49 @@ Check whether a patch file would work, and then apply it:
 
 ```fatigue --apply autoloot.mfpatch```
 
+### Values
+
+`--patch`, `--expect`, `--pattern` and `--scan` can use `type:value` instead of hex bytes, for example `int32:1337`,
+`float:0.5` or `utf16:Hello`. Whole numbers can also be hex, like `uint32:0xBEEF`.
+
+| Types | |
+|---|---|
+| `int8`, `int16`, `int32`, `int64` | Whole numbers. `int32` is the most common |
+| `uint8`, `uint16`, `uint32`, `uint64` | Whole numbers that can't be negative |
+| `float`, `double` | Numbers with a fraction. Games mostly use `float` |
+| `utf8`, `utf16` | Text. Windows programs often use `utf16`. A null isn't added to the end |
+
+Read a number, and change it only if it is still 60:
+
+```fatigue -s game.exe --section .data --address 0x1234 --read-as float```
+
+```fatigue -s game.exe --section .data --address 0x1234 --expect float:60 --patch float:120```
+
+### Pointers
+
+Most values are in a different place every time a game runs, but can be found by following pointers from a place that
+doesn't change. `--follow` reads a pointer at the location and adds the first offset, then does the same from there for
+each of the other offsets. Then `--read`, `--read-as` and `--patch` use the last address. Pointers are 4 bytes in 32-bit Windows programs.
+
+This is the same as the address `"game.exe"+0x3C5A8` with the offsets 10 and 48 in Cheat Engine. Note that Cheat Engine
+shows the offsets as hex, and the first one at the bottom:
+
+```fatigue -s game.exe --section loaded --address 0x3C5A8 --follow 0x10,0x48 --read-as int32```
+
+### Scan
+
+`--scan` finds every place in writable memory that has a value. The process keeps running during the scan.
+
+```fatigue -s game.exe --scan int32:1337```
+
+```fatigue -s game.exe --scan float:99.5..100.5```
+
+- Numbers are only found at multiples of their size, because that is where compilers put them. Use `--align 1` to search
+  everywhere
+- Numbers with a fraction are rarely exactly what a game displays, so use a range. It includes both ends
+- The first 100 results are shown, use `--limit` for more. Results in a file are shown like `game.exe+0x3C5A8`, and
+  usually stay the same until the game is updated. Use `--absolute` for the others
+
 ### Elf sections and symbols
 
 These are read from the file on disk, because they usually aren't in memory. The file is compared with the process
@@ -133,7 +182,9 @@ the [patch file format](docs/patch-files.md).
 `--json` prints a single object to stdout. Warnings and errors may also be printed to stderr. `ok` is always there; if
 it is false there is an `error` with a `code` and `message`, along with anything that was found before the error.
 Addresses are hex strings: `address` is absolute, `offset` and `matches` are relative to the start of `region`. At most
-100 matches or symbols are listed, but `matchCount` or `symbolCount` is the real number.
+100 matches or symbols are listed (or `--limit` for scans), but `matchCount` or `symbolCount` is the real number. `values`
+are numbers or strings; use a 64-bit type for numbers when parsing it. For scans, `matches` are objects with an absolute
+`address`, and a `module` and `offset` if it is in a file.
 
 ```json
 {"process":{"pid":523340,"name":"sekiro.exe","cmdline":"..."},"action":"read","region":{"name":".text","start":"0x140001000","end":"0x142a00000"},"offset":"0x100","address":"0x140001100","size":2,"bytes":"A0A1","ok":true}
@@ -180,8 +231,8 @@ Basic library use:
 See `CMakeLists.txt` and `demo.cpp` for a good example. Use `-DFATIGUE_STATIC=ON` to build tools that run on any
 distribution.
 
-To make a release, change the version in `CMakeLists.txt`, write `RELEASE_NOTES.md`, and push a tag with the same version, like `v2.0.0`. CI
-builds and tests the files, and adds them to a draft release.
+To make a release, change the version in `CMakeLists.txt`, write `RELEASE_NOTES.md`, and push a tag with the same
+version, like `v2.0.0`. CI builds and tests the files, and adds them to a draft release.
 
 ## Testing
 

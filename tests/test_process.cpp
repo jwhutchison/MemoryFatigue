@@ -238,6 +238,67 @@ TEST(attach_stops_every_thread)
     }
 }
 
+TEST(scan_runs_while_the_process_does)
+{
+    Counter counter;
+    CHECK(proc::attach(counter.pid));
+    // Only the shared memory, because AddressSanitizer adds a lot to scan
+    const auto shared = reinterpret_cast<uintptr_t>(counter.shared);
+    scan::Scanner scanner(counter.pid, [&](const proc::Map& map) { return map.contains(shared); });
+    CHECK(scanner.maps().size() == 1);
+    CHECK(proc::detach(counter.pid));
+    const long before = counter.shared->loops;
+    int scans = 0, found = 0;
+    for (; scans < 20 || (counter.shared->loops == before && scans < 2000); scans++) {
+        found += scanner.scan(scan::Query::parse("int32:0..1"), 10).count > 0;
+        usleep(1000);
+    }
+    CHECK(found == scans);
+    CHECK(counter.isRunning());
+    CHECK(counter.shared->loops > before);
+}
+
+TEST(scan_finds_everything_exactly_once)
+{
+    // Larger than a few chunks (4 MiB), with a hole, and matches around every edge
+    const size_t chunk = 4 * 1024 * 1024, size = chunk * 3 + PAGE * 5, hole = chunk + PAGE * 7;
+    auto* memory = static_cast<uint8_t*>(mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    memset(memory, 1, size);
+    const uint64_t value = 0x1122334455667788;
+    std::vector<uintptr_t> expected;
+    for (size_t at : {size_t(0), chunk - 8, chunk, hole - 8, hole + PAGE, chunk * 2 - 3, chunk * 3 - 7, chunk * 3 + 16, size - 8}) {
+        memcpy(memory + at, &value, 8);
+        expected.push_back(reinterpret_cast<uintptr_t>(memory) + at);
+    }
+    munmap(memory + hole, PAGE);
+
+    pid_t pid = fork();
+    if (pid == 0) { alarm(60); for (;;) pause(); }
+    CHECK(proc::attach(pid));
+    scan::Scanner scanner(pid, [&](const proc::Map& map) {
+        return map.end > uintptr_t(memory) && map.start < uintptr_t(memory) + size;
+    });
+    CHECK(scanner.maps().size() == 2); // before and after the hole
+    auto inMemory = [&](scan::Query query) {
+        auto found = scanner.scan(query, 1000).addresses;
+        std::erase_if(found, [&](uintptr_t at) { return at < uintptr_t(memory) || at >= uintptr_t(memory) + size; });
+        return found;
+    };
+
+    scan::Query number = scan::Query::parse("uint64:0x1122334455667788");
+    auto aligned = expected;
+    std::erase_if(aligned, [](uintptr_t at) { return at % 8 != 0; });
+    CHECK(aligned.size() == expected.size() - 2);
+    CHECK(inMemory(number) == aligned);
+    number.align = 1;
+    CHECK(inMemory(number) == expected);
+    CHECK(inMemory(scan::Query::parse("88 77 66 ?? 44 33 22 11")) == expected);
+
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+    munmap(memory, size);
+}
+
 TEST(attach_explains_that_something_else_is_attached)
 {
     Counter counter;

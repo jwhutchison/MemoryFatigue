@@ -20,13 +20,14 @@ TARGET_NOPIE = os.environ["TARGET_NOPIE"]
 OK, ERROR, USAGE, PROCESS_NOT_FOUND, ATTACH_FAILED, NOT_FOUND, AMBIGUOUS, MISMATCH, MEMORY, CANCELLED = range(10)
 
 
-def fake_exe():
+def fake_exe(magic=0x20B):
     """A minimal PE file with .text at 0x1000 and .data at 0x2000"""
     data = bytearray(0x3000)
     data[0:2] = b"MZ"
     struct.pack_into("<i", data, 0x3C, 0x80)
     struct.pack_into("<IHHIIIHH", data, 0x80, 0x4550, 0x8664, 2, 0, 0, 0, 0xF0, 0x22)
-    struct.pack_into("<H", data, 0x98, 0x20B)
+    struct.pack_into("<H", data, 0x98, magic)
+    struct.pack_into("<I", data, 0x98 + 56, 0x3000)
     for i, (name, address) in enumerate(((b".text", 0x1000), (b".data", 0x2000))):
         struct.pack_into("<8sII", data, 0x98 + 0xF0 + i * 40, name, 0x1000, address)
     data[0x1000:0x3000] = b"\x11" * 0x2000
@@ -51,11 +52,11 @@ class CliTest(unittest.TestCase):
         process.address = int(process.stdout.readline(), 16)
         return process
 
-    def start_exe(self, path="fake.exe", **env):
+    def start_exe(self, path="fake.exe", magic=0x20B, **env):
         path = os.path.join(self.dir, path)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as file:
-            file.write(fake_exe())
+            file.write(fake_exe(magic))
         return self.start(TARGET, path, **env)
 
     def fatigue(self, *args, code=0, **options):
@@ -505,6 +506,134 @@ class Sections(CliTest):
         self.assertEqual([section["name"] for section in sections], [".text", ".data"])
         self.assertEqual(int(sections[0]["start"], 16), process.address + 0x1000)
         self.json("-p", process.pid, "-m", "fake.exe", "--symbol", "main", code=NOT_FOUND)
+
+
+class Values(CliTest):
+    def test_write_and_read(self):
+        process = self.start_exe()
+        at = ("-p", process.pid, "-m", "fake.exe", "--section", "data", "--address", 0x20)
+        for kind, value, data in (
+            ("int8", -2, "FE"), ("uint16", 0xBEEF, "EFBE"), ("int32", -1337, "C7FAFFFF"), ("uint64", 2**64 - 1, "FF" * 8),
+            ("float", 0.5, "0000003F"), ("double", -1e300, None), ("utf8", "h\u00e9", "68C3A9"), ("utf16", "\U0001F600", "3DD800DE"),
+        ):
+            with self.subTest(kind=kind):
+                output = self.json(*at, "--patch", f"{kind}:{value}")
+                if data:
+                    self.assertEqual(output["patch"], data)
+                count = {"utf8": ("--count", 3), "utf16": ("--count", 2)}.get(kind, ())
+                self.assertEqual(self.json(*at, "--read-as", kind, *count)["values"], [value])
+                self.json(*at, "--expect", f"{kind}:{value}", "--patch", "00", "--dry-run")
+                self.json(*at, "--expect", "77", "--patch", f"{kind}:{value}", code=MISMATCH)
+
+    def test_arrays_and_edges(self):
+        process = self.start_exe()
+        args = ("-p", process.pid, "-m", "fake.exe", "--address")
+        self.assertEqual(self.json(*args, 0x100, "--read-as", "uint8", "--count", 3)["values"], [0xA0, 0xA1, 0xA2])
+        self.json(*args, 0xFFE, "--read-as", "int32", code=MEMORY)
+        # Text ends at the end of the section
+        self.assertEqual(self.json(*args, 0xFFE, "--read-as", "utf8")["values"], ["\x11\x11"])
+        self.assertIn("inf", str(self.json(*args, 0x100, "--patch", "float:inf")) + str(self.json(*args, 0x100, "--read-as", "float")["values"]))
+        self.assertEqual(self.json(*args, 0, "--section", "loaded", "--read-as", "utf8", "--count", 2)["values"], ["MZ"])
+
+    def test_pattern(self):
+        process = self.start_exe()
+        self.assertEqual(self.json("-p", process.pid, "-m", "fake.exe", "--pattern", "uint32:0xA3A2A1A0")["matches"], ["0x100"])
+
+    def test_invalid(self):
+        for args in (["--patch", "int8:128"], ["--patch", "uint8:-1"], ["--patch", "int32:"], ["--patch", "int32:1.5"], ["--patch", "int32:0x-1"],
+                     ["--patch", "nope:1"], ["--patch", "utf8:"], ["--expect", "int32:x", "--patch", "00"], ["--read-as", "nope"],
+                     ["--read-as", "int32", "--read", 1], ["--read-as", "int32", "--count", 0], ["--count", 1]):
+            with self.subTest(args=args):
+                self.json("-p", os.getpid(), "--address", 0, *args, code=USAGE)
+
+
+class Follow(CliTest):
+    def test_follow(self):
+        for target in (TARGET, TARGET_NOPIE):
+            process = self.start(target)
+            args = ("-p", process.pid, "--symbol", "chain", "--follow")
+            self.assertEqual(self.json(*args, "0x10,0x20", "--read-as", "int32")["values"], [0x5CA1AB1E])
+            self.assertEqual(self.json(*args, "0x10,0x24", "--read-as", "float")["values"], [1234.5])
+            self.assertEqual(self.json(*args, "0x10, 0x28", "--read-as", "utf16")["values"], ["Za\u017c\u00f3\u0142\u0107!"])
+            self.assertEqual(self.json(*args, "0x18,-8", "--read", 1, code=MEMORY)["pointers"][0], self.json("-p", process.pid, "--symbol", "chain")["address"])
+            output = self.json(*args, "0x10,0x20", "--expect", "int32:0x5CA1AB1E", "--patch", "int32:7", "--yes")
+            self.assertEqual(len(output["pointers"]), 2)
+            self.assertEqual(self.json("-p", process.pid, "--absolute", output["address"], "--read-as", "int32")["values"], [7])
+            self.fatigue("--undo", output["undoFile"])
+            self.assertEqual(self.json(*args, "0x10,0x20", "--read-as", "int32")["values"], [0x5CA1AB1E])
+
+    def test_errors(self):
+        process = self.start(TARGET)
+        args = ("-p", process.pid, "--symbol", "chain", "--follow")
+        self.assertIn("pointer 2", self.json(*args, "0,0", "--read", 1, code=MEMORY)["error"]["message"])
+        self.assertIn("null", self.json(*args, "0,0", "--read", 1, code=MEMORY)["error"]["message"])
+        for bad in ("", "x", "1,", ",1", "--1", "0x100000000"):
+            self.json(f"--follow={bad}", "-p", process.pid, "--symbol", "chain", code=USAGE)
+        self.json("-p", process.pid, "--follow", "0", code=USAGE)
+        self.json("-p", process.pid, "--absolute", "0x10", "--read", 1, code=MEMORY)
+
+    def test_patch_file(self):
+        process = self.start(TARGET)
+        path = os.path.join(self.dir, "chain.mfpatch")
+        with open(path, "w") as file:
+            file.write("format = 1\n[process]\nstatus = target\n[patch]\nsymbol = chain\nfollow = 0x10, 0x20\n"
+                       "expect = int32:0x5CA1AB1E\npatch = int32:-5\n")
+        self.fatigue("--apply", path, "-p", process.pid, "--yes")
+        self.assertEqual(self.json("-p", process.pid, "--symbol", "chain", "--follow", "0x10,0x20", "--read-as", "int32")["values"], [-5])
+
+    @unittest.skipUnless(platform.machine() == "x86_64", "needs MAP_32BIT")
+    def test_32_bit_pointers(self):
+        process = self.start_exe(magic=0x10B, LOW_MEMORY="1")
+        low = int(self.json("-p", process.pid, "--scan", "uint32:0x5CA1AB1F")["matches"][0]["address"], 16)
+        self.assertLess(low, 2**32)
+        at = ("-p", process.pid, "-m", "fake.exe", "--section", "loaded", "--address", 0x2020)
+        # The next 4 bytes are not zero, so this fails if 8 bytes are read
+        self.json(*at, "--patch", f"uint32:{low - 4}")
+        self.assertEqual(self.json(*at, "--follow", "4", "--read-as", "uint32")["values"], [0x5CA1AB1F])
+
+
+class Scan(CliTest):
+    def scan(self, process, *args, **options):
+        return self.json("-p", process.pid, "--scan", *args, **options)
+
+    def test_scan(self):
+        process = self.start(TARGET)
+        address = self.json("-p", process.pid, "--symbol", "chain", "--follow", "0x10,0x20")["address"]
+        for query in ("int32:0x5CA1AB1E", "int32:0x5CA1AB1D..0x5CA1AB1F", "1E AB ?? 5C"):
+            with self.subTest(query=query):
+                output = self.scan(process, query)
+                self.assertIn(address, [match["address"] for match in output["matches"]])
+                self.assertEqual(output["matchCount"], len(output["matches"]))
+        self.assertIn(hex(int(address, 16) + 4), [match["address"] for match in self.scan(process, "float:1234..1235")["matches"]])
+        self.assertIn(hex(int(address, 16) + 8), [match["address"] for match in self.scan(process, "utf16:Za\u017c\u00f3\u0142\u0107")["matches"]])
+        self.scan(process, "int64:0x7E57ED0123456789", code=NOT_FOUND)
+
+    def test_module(self):
+        process = self.start(TARGET)
+        match, = [match for match in self.scan(process, "DE AD BE EF 13 37 CA FE")["matches"] if int(match["address"], 16) == process.address]
+        self.assertEqual(match["module"], "target")
+        self.assertEqual(self.json("-p", process.pid, "--section", "loaded", "--address", match["offset"], "--read", 2)["bytes"], "DEAD")
+
+    def test_alignment(self):
+        process = self.start(TARGET)
+        value = "uint32:0x01FECA37"  # in the middle of needle, not aligned
+        self.scan(process, value, code=NOT_FOUND)
+        self.assertIn(hex(process.address + 5), [match["address"] for match in self.scan(process, value, "--align", 1)["matches"]])
+
+    def test_limit(self):
+        process = self.start(TARGET)
+        some, more = (self.scan(process, "uint8:0", "--limit", n) for n in (5, 50))
+        self.assertGreater(some["matchCount"], 50)
+        self.assertEqual((len(some["matches"]), len(more["matches"])), (5, 50))
+        self.assertEqual(some["matches"], more["matches"][:5])
+        self.assertLess(some["scannedBytes"], 1 << 30)  # not the 64 GB that is reserved
+
+    def test_invalid(self):
+        process = self.start(TARGET)
+        for args in (["int32:5..1"], ["int32:1.."], ["int32:..1"], ["nope:1"], ["1"], ["?? 11"], [""], ["11", "--align", 3], ["11", "--limit", 0],
+                     ["11", "--address", 0], ["11", "-m", "x"]):
+            with self.subTest(args=args):
+                self.scan(process, *args, code=USAGE)
 
 
 class Errors(CliTest):
