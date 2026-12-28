@@ -108,6 +108,7 @@ struct options {
     int align = 0; // 0 for the default
     std::string expect;
     std::string patch;
+    std::string hook;
     std::string undo;
     std::string apply;
 
@@ -170,6 +171,7 @@ options parseArgs(int argc, char* args[])
         TCLAP::ValueArg<int> alignArg("", "align", "Only scan addresses that are a multiple of this (default is the size of numbers, or 1)", false, 0, "int", cmd);
         TCLAP::ValueArg<std::string> expectArg("", "expect", "Only patch if these bytes are there now (wildcards allowed)", false, "", "string", cmd);
         TCLAP::ValueArg<std::string> patchArg("", "patch", "Patch to apply at offset, as hex or type:value (e.g. int32:1337)", false, "", "string", cmd);
+        TCLAP::ValueArg<std::string> hookArg("", "hook", "Code to run at offset instead of the bytes in expect, as hex. It goes in new memory (64-bit only)", false, "", "string", cmd);
         TCLAP::ValueArg<std::string> undoArg("", "undo", "Undo a patch, using the undo file that was saved for it", false, "", "file", cmd);
 
         TCLAP::ValueArg<std::string> applyArg("", "apply", "Apply all of the patches in a patch file", false, "", "file", cmd);
@@ -210,7 +212,7 @@ options parseArgs(int argc, char* args[])
             for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
                 &pidArg, &cmdlineArg, &statusNameArg, &mapArg, &showMapsArg, &showSectionsArg, &showSymbolsArg,
                 &sectionArg, &addressArg, &absoluteArg, &patternArg, &symbolArg, &followArg, &readAsArg, &countArg,
-                &scanArg, &limitArg, &alignArg, &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &applyArg, &noUndoArg,
+                &scanArg, &limitArg, &alignArg, &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &hookArg, &applyArg, &noUndoArg,
                 &resultsArg, &nextArg, &backArg, &withinArg,
                 &findPointersArg, &checkPointersArg, &depthArg, &maxOffsetArg
             }) {
@@ -245,7 +247,7 @@ options parseArgs(int argc, char* args[])
             for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
                 &pidArg, &cmdlineArg, &statusNameArg, &mapArg, &showMapsArg, &showSectionsArg, &showSymbolsArg,
                 &sectionArg, &addressArg, &absoluteArg, &patternArg, &symbolArg, &followArg, &readAsArg, &countArg,
-                &scanArg, &alignArg, &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &applyArg,
+                &scanArg, &alignArg, &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &hookArg, &applyArg,
                 &findPointersArg, &checkPointersArg, &depthArg, &maxOffsetArg
             }) {
                 require(!arg->isSet(), std::format("Next and back can't be used with {}", arg->getName()));
@@ -269,7 +271,7 @@ options parseArgs(int argc, char* args[])
             for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
                 &showMapsArg, &showSectionsArg, &showSymbolsArg, &sectionArg, &addressArg, &absoluteArg, &patternArg,
                 &symbolArg, &followArg, &readAsArg, &countArg, &scanArg, &limitArg, &alignArg,
-                &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &resultsArg, &nextArg, &backArg, &withinArg,
+                &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &hookArg, &resultsArg, &nextArg, &backArg, &withinArg,
                 &findPointersArg, &checkPointersArg, &depthArg, &maxOffsetArg
             }) {
                 require(!arg->isSet(), std::format("Apply can't be used with {}", arg->getName()));
@@ -299,6 +301,7 @@ options parseArgs(int argc, char* args[])
         // A range is only possible when nothing is written
         opts.expect = checkPointersArg.isSet() ? expectArg.getValue() : parseBytes("Expect", expectArg.getValue());
         opts.patch = parseBytes("Patch", patchArg.getValue());
+        opts.hook = parseBytes("Hook", hookArg.getValue());
         opts.read = readArg.getValue();
 
         try {
@@ -342,7 +345,7 @@ options parseArgs(int argc, char* args[])
             require(findPointersArg.isSet() != checkPointersArg.isSet(), "Only one of find-pointers and check-pointers can be used");
             for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
                 &mapArg, &showMapsArg, &showSectionsArg, &showSymbolsArg, &sectionArg, &addressArg, &patternArg, &symbolArg,
-                &followArg, &readAsArg, &countArg, &scanArg, &alignArg, &matchArg, &offsetArg, &readArg, &patchArg, &withinArg
+                &followArg, &readAsArg, &countArg, &scanArg, &alignArg, &matchArg, &offsetArg, &readArg, &patchArg, &hookArg, &withinArg
             }) {
                 require(!arg->isSet(), std::format("Find-pointers and check-pointers can't be used with {}", arg->getName()));
             }
@@ -382,18 +385,20 @@ options parseArgs(int argc, char* args[])
         require(!absoluteArg.isSet() || (!sectionArg.isSet() && !offsetArg.isSet()), "Section and offset can't be used with absolute");
         require(!symbolArg.isSet() || !opts.symbol.empty(), "Symbol can't be empty");
         require(!symbolArg.isSet() || !sectionArg.isSet(), "Section can't be used with symbol");
-        require(opts.read < 0 || !patchArg.isSet(), "Read and patch cannot both be used");
-        require(locations == 1 || (opts.read < 0 && !patchArg.isSet()), "Read and patch need a pattern, symbol or address");
+        require((opts.read >= 0) + patchArg.isSet() + hookArg.isSet() <= 1, "Only one of read, patch and hook can be used");
+        require(locations == 1 || (opts.read < 0 && !patchArg.isSet() && !hookArg.isSet()), "Read, patch and hook need a pattern, symbol or address");
         require(!patternArg.isSet() || !opts.section.empty(), "Section must be specified when using pattern");
         require(!patternArg.isSet() || hex::isValid(opts.pattern), "Pattern must be a valid hex string (wildcards allowed)");
         require(!opts.pattern.starts_with('?'), "Pattern can't start with a wildcard");
         require(!patchArg.isSet() || hex::isValid(opts.patch, true), "Patch must be a valid hex string");
+        require(!hookArg.isSet() || hex::isValid(opts.hook, true), "Hook must be a valid hex string");
+        require(!hookArg.isSet() || hex::split(opts.expect).size() >= hook::JUMP_SIZE, "Hook needs at least 5 bytes to expect, all of them are replaced");
         require(!expectArg.isSet() || isPointers || hex::isValid(opts.expect), "Expect must be a valid hex string (wildcards allowed)");
-        require(!expectArg.isSet() || isPointers || patchArg.isSet(), "Expect can only be used with patch and check-pointers");
+        require(!expectArg.isSet() || isPointers || patchArg.isSet() || hookArg.isSet(), "Expect can only be used with patch, hook and check-pointers");
         require(!matchArg.isSet() || ((patternArg.isSet() || symbolArg.isSet()) && opts.match >= 1), "Match must be at least 1, and needs a pattern or symbol");
 
         // Some options require verbose to make any sense
-        if (opts.interactive || opts.dryRun || opts.read >= 0 || opts.patch.empty()) {
+        if (opts.interactive || opts.dryRun || opts.read >= 0 || (opts.patch.empty() && opts.hook.empty())) {
             opts.verbose = true;
         }
 
@@ -888,8 +893,32 @@ void checkPatch(const options& opts, const Patch& patch, json::Object& result)
     }
 }
 
-/** Apply every patch, or none of them if one fails */
-void applyPatches(const options& opts, std::vector<Patch>& patches, bool isElf, const std::string& statusName, json::Object& result)
+/** Get the bytes to write for a hook before it is located: anything that has the same size */
+std::string hookPlaceholder(const options& opts)
+{
+    std::string bytes;
+    for (size_t i = 0; i < hex::split(opts.expect).size(); i++) bytes += "00 ";
+    return string::trim(bytes);
+}
+
+/** Replace the placeholder by a jump to a new hook. Nothing changes in the process until the patches are applied */
+Patch makeHook(const options& opts, const Target& target, const Patch& patch, std::vector<hook::Hook>& hooks, json::Object& result)
+{
+    // The size of the pointers says enough about a Windows program, Elf files are always 64-bit here
+    proc::Map map = findMap(opts, target);
+    if (pe::isValidPE(map) && openPe(map).pointerSize() != sizeof(uint64_t))
+        throw CliError(ExitCode::Error, "Hooks are only possible in 64-bit programs");
+
+    const Region region = patch.region();
+    const hook::Hook hook = hook::plan(target.pid, region.start + patch.patchAddress(), patch.patch().size(), hex::parse(opts.hook), hooks);
+    hooks.push_back(hook);
+    result.add("hook", json::Object().add("address", toHexAddress(hook.address)).add("size", int64_t(hook.code.size())));
+    logInfo(std::format("Hook: {} bytes of code go to {:#x}", hook.code.size(), hook.address));
+    return Patch(region, patch.patchAddress(), hook.jump);
+}
+
+/** Apply every patch, or none of them if one fails. The patches of hooks are the jumps to them */
+void applyPatches(const options& opts, std::vector<Patch>& patches, const std::vector<hook::Hook>& hooks, bool isElf, const std::string& statusName, json::Object& result)
 {
     result.add("dryRun", opts.dryRun);
     if (opts.dryRun) {
@@ -904,14 +933,33 @@ void applyPatches(const options& opts, std::vector<Patch>& patches, bool isElf, 
         confirm(opts);
     }
 
-    // Save first, so that there is no moment where a patch is applied and can't be undone
-    std::string undoFile;
-    if (!opts.noUndo) undoFile = saveUndoFile(patches, statusName);
-
     // Failed writes are logged
     auto attempt = [](auto action) {
         try { return action(); } catch (const std::runtime_error&) { return false; }
     };
+
+    // The code has to be there before anything can jump to it
+    const pid_t pid = patches.front().region().pid;
+    size_t installed = 0;
+    auto uninstallHooks = [&] {
+        bool ok = true;
+        while (installed > 0) ok = attempt([&] { hook::uninstall(pid, hooks[--installed]); return true; }) && ok;
+        return ok;
+    };
+
+    std::string undoFile;
+    try {
+        for (auto& hook : hooks) hook::clearSite(pid, hook);
+        for (auto& hook : hooks) {
+            hook::install(pid, hook);
+            installed++;
+        }
+        // Save first, so that there is no moment where a patch is applied and can't be undone
+        if (!opts.noUndo) undoFile = saveUndoFile(patches, statusName);
+    } catch (...) {
+        uninstallHooks();
+        throw;
+    }
 
     for (size_t i = 0; i < patches.size(); i++) {
         if (attempt([&] { return patches[i].apply(); })) {
@@ -923,6 +971,7 @@ void applyPatches(const options& opts, std::vector<Patch>& patches, bool isElf, 
         for (size_t j = i; j-- > 0;) restored = attempt([&] { return patches[j].restore(); }) && restored;
 
         if (!restored) throw CliError(ExitCode::Memory, "Failed to apply patch, and FAILED TO RESTORE the ones before it. The process may be unstable");
+        uninstallHooks();
         std::error_code error;
         if (!undoFile.empty()) std::filesystem::remove(undoFile, error); // we just made it, and nothing changed
         throw CliError(ExitCode::Memory, patches.size() > 1 ? "Failed to apply patch, nothing was changed" : "Failed to apply patch");
@@ -1077,6 +1126,7 @@ void runApply(options opts, json::Object& result)
 
     // Check everything before changing anything
     std::vector<Patch> patches;
+    std::vector<hook::Hook> hooks;
     std::vector<std::string> names;
     json::Array results;
     bool isElf = false;
@@ -1095,7 +1145,8 @@ void runApply(options opts, json::Object& result)
         entryOpts.offset = entry.offset.value_or(0);
         entryOpts.match = entry.match.value_or(0);
         entryOpts.expect = value::toHex(entry.expect);
-        entryOpts.patch = value::toHex(entry.patch);
+        entryOpts.hook = value::toHex(entry.hook);
+        entryOpts.patch = entry.hook.empty() ? value::toHex(entry.patch) : hookPlaceholder(entryOpts);
 
         auto fail = [&](ExitCode code, const std::string& message) {
             results.add(entryResult);
@@ -1105,7 +1156,8 @@ void runApply(options opts, json::Object& result)
 
         try {
             logInfo(std::format("Patch {}", name));
-            const Patch patch = locate(entryOpts, target, isElf, entryResult);
+            Patch patch = locate(entryOpts, target, isElf, entryResult);
+            if (!entry.hook.empty() && patch.isValid()) patch = makeHook(entryOpts, target, patch, hooks, entryResult);
             checkPatch(entryOpts, patch, entryResult);
 
             // The original bytes of one would depend on the other, so they couldn't be undone reliably
@@ -1126,7 +1178,7 @@ void runApply(options opts, json::Object& result)
     }
 
     result.add("patches", results);
-    applyPatches(opts, patches, isElf, target.statusName, result);
+    applyPatches(opts, patches, hooks, isElf, target.statusName, result);
 }
 
 /** A comma separated list, like "int32:1,2,3" or "int32:1,float:0.5". The type can be left out if it is the same as before */
@@ -1422,21 +1474,25 @@ void run(const options& opts, json::Object& result)
         return;
     }
 
-    result.add("action", opts.read > 0 ? "read" : !opts.patch.empty() ? "patch" : "search");
+    result.add("action", opts.read > 0 ? "read" : !opts.hook.empty() ? "hook" : !opts.patch.empty() ? "patch" : "search");
 
     attachToTarget(opts, target);
     if (opts.interactive) confirm(opts);
     if (opts.address >= 0 && opts.offset != 0) logWarning("Ignoring offset for specified address");
 
     bool isElf = false;
-    Patch patch = locate(opts, target, isElf, result);
+    options locateOpts = opts;
+    if (!opts.hook.empty()) locateOpts.patch = hookPlaceholder(opts);
+    Patch patch = locate(locateOpts, target, isElf, result);
 
     if (opts.read > 0) {
         runRead(opts, patch, result);
-    } else if (!opts.patch.empty()) {
+    } else if (!opts.patch.empty() || !opts.hook.empty()) {
+        std::vector<hook::Hook> hooks;
+        if (!opts.hook.empty() && patch.isValid()) patch = makeHook(opts, target, patch, hooks, result);
         checkPatch(opts, patch, result);
         std::vector<Patch> patches{patch};
-        applyPatches(opts, patches, isElf, target.statusName, result);
+        applyPatches(opts, patches, hooks, isElf, target.statusName, result);
     } else if (opts.pattern.empty()) {
         logInfo(std::format("Address {:#x} in region {}", patch.patchAddress(), patch.region().toString()));
     } else {

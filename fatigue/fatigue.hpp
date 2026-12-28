@@ -15,3 +15,4 @@
 #include "scan.hpp"
 #include "ScanResults.hpp"
 #include "pointers.hpp"
+#include "hook.hpp"

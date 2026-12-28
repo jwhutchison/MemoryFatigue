@@ -49,10 +49,38 @@ One for each change.
 | `offset` | Offset from the pattern or symbol, can be negative |
 | `follow` | Pointers to follow from there, as a list of offsets like `0x10, 0x48`. Same as `--follow` |
 | `expect` | Bytes that must be there now, wildcards allowed. Recommended |
-| `patch` | Bytes to write. Required |
+| `patch` | Bytes to write. Either this or `hook` is required |
+| `hook` | Code to run instead of the bytes in `expect`, see below |
 
 `pattern`, `expect` and `patch` can also be a value with a type, like `int32:1337` or `float:0.5`. The types are listed in
 the [README](../README.md#values).
+
+## Hooks
+
+A hook runs extra code at some place in a program, when there is no room to change the code that is there. Only for
+64-bit programs.
+
+```ini
+# Multiply by 100 instead of adding 0x11223344
+[patch multiply]
+pattern = 89 F8 05 44 33 22 11
+expect = 89 F8 05 44 33 22 11
+hook = 6B C7 64
+```
+
+Memory is created for the code in `hook`, and everything in `expect` is replaced by a jump to it. After the last
+instruction it jumps back to what is after the replaced code. `hook` is already assembled, like all other bytes:
+
+- `expect` is required, and must be whole instructions with at least 5 bytes together. Other code must not jump to the
+  middle of them, and a call can only be the last one
+- The replaced instructions don't run anymore. Repeat them in the hook if they are still needed
+- Save and restore every register and flag that the hook changes, unless that is the point
+- The address of the hook is different every time. Relative jumps and data have to stay inside of the hook
+- The memory can be written, so variables can be part of the code if it jumps past them. The address of the hook is
+  printed with `--verbose` or `--json`
+
+Threads that are at the replaced code are moved past it first. If something would return to the middle of it, nothing is
+changed. After an undo the memory of the hook stays until the program exits, because a thread could still be using it.
 
 ## Undo files
 

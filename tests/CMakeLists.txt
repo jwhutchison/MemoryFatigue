@@ -1,5 +1,5 @@
 # Library tests: pure functions, then memory access against forked child processes
-foreach(name unit process)
+foreach(name unit process hook)
     add_executable(test_${name} test_${name}.cpp $<TARGET_OBJECTS:fatigue_objects>)
     add_test(NAME ${name} COMMAND test_${name})
     set_tests_properties(${name} PROPERTIES TIMEOUT 60)
@@ -20,7 +20,7 @@ if(Python3_FOUND)
     target_link_options(target_nopie PRIVATE -no-pie)
 
     # One test per class, so that ctest can run them in parallel
-    foreach(name Reading Patching Patterns Finding Selecting Json Undo Apply Sections Values Follow Scan Narrow Pointers Elf Errors)
+    foreach(name Reading Patching Patterns Finding Selecting Json Undo Apply Sections Values Follow Scan Narrow Pointers Hooks Elf Errors)
         add_test(
             NAME cli_${name}
             COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_cli.py ${name}

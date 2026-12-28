@@ -51,6 +51,8 @@ namespace fatigue {
             std::string expect;
             /** Bytes to write */
             std::string patch;
+            /** Or code to run instead of the bytes in expect */
+            std::string hook;
         };
 
         std::string name;

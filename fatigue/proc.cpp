@@ -436,6 +436,12 @@ namespace fatigue::proc {
         return true;
     }
 
+    std::vector<pid_t> getAttachedThreads(pid_t pid)
+    {
+        const auto it = s_attached.find(pid);
+        return it == s_attached.end() ? std::vector<pid_t>{} : std::vector<pid_t>(it->second.begin(), it->second.end());
+    }
+
     bool detach(pid_t pid)
     {
         auto it = s_attached.find(pid);
