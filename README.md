@@ -299,15 +299,16 @@ string, and `step` is the number of steps in the file. For pointers, `chains` ar
 | 8 | `memory` | Memory can't be read or written, or is out of bounds |
 | 9 | `cancelled` | Not confirmed |
 
-## Sekiro: Shadows Die Twice Game Patcher
+## Game patchers
 
-Also included in releases is a patcher specifically for patching Sekiro in Linux to unlock FPS and some
-other handy features. See [patchers/sekiro/README.md] for details.
+The Sekiro patcher that was included here moved to
+[linux-game-patchers](https://github.com/jwhutchison/linux-game-patchers).
 
 ## Library
 
 For more complex patch tasks, you will need to build the tool you want. The code is fairly well documented
-and simple, and have a look at demo.cpp or patchers/**/main.cpp for more examples.
+and simple, and have a look at demo.cpp or
+[linux-game-patchers](https://github.com/jwhutchison/linux-game-patchers) for more examples.
 
 Note, this is meant for Linux, and for my use case in particular. It may or may not work in other
 environments that support the `/proc/pid` interface and PTRACE. I welcome contributions.
@@ -322,8 +323,8 @@ Basic library use:
 
 ## Building
 
-See `CMakeLists.txt` and `demo.cpp` for a good example. Use `-DFATIGUE_STATIC=ON` to build tools that run on any
-distribution.
+See `CMakeLists.txt` and `demo.cpp` for a good example. Use `-DFATIGUE_STATIC=ON` to build a `fatigue` that runs on
+any distribution.
 
 To make a release, change the version in `CMakeLists.txt`, write `RELEASE_NOTES.md`, and push a tag with the same
 version, like `v2.0.0`. CI builds and tests the files, and adds them to a draft release.

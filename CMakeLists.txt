@@ -2,11 +2,11 @@ cmake_minimum_required(VERSION 3.21)
 
 project(
     MemoryFatigue
-    VERSION 2.1.0
+    VERSION 2.1.1
     LANGUAGES CXX)
 
 option(FATIGUE_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
-option(FATIGUE_STATIC "Link the tools statically, so that they run on any distribution" OFF)
+option(FATIGUE_STATIC "Link fatigue statically, so that it runs on any distribution" OFF)
 option(FATIGUE_SANITIZE "Build with address and undefined behavior sanitizers" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -57,18 +57,8 @@ add_executable(
     $<TARGET_OBJECTS:fatigue_objects>
 )
 
-# Game-specific patchers
-
-add_executable(
-    sekiropatcher
-    patchers/sekiro/main.cpp
-    $<TARGET_OBJECTS:fatigue_objects>
-)
-
 if(FATIGUE_STATIC)
-    foreach(name fatigue sekiropatcher)
-        target_link_options(${name} PRIVATE -static -s)
-    endforeach()
+    target_link_options(fatigue PRIVATE -static -s)
 endif()
 
 if(FATIGUE_TESTS)
