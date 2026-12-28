@@ -154,7 +154,8 @@ namespace fatigue {
             check(!hasPattern || hex::isValid(entry.pattern), "pattern is not valid hex");
             check(!entry.pattern.starts_with('?'), "pattern can't start with a wildcard");
             check(hasPattern || (!entry.match && !entry.offset), "match and offset need a pattern");
-            check(!entry.match || *entry.match >= 1, "match starts at 1");
+            check(!entry.match || (*entry.match >= 1 && *entry.match <= INT32_MAX), "match starts at 1, or is out of range");
+            check(!entry.address || *entry.address <= INT64_MAX, "address is out of range");
             check(!entry.offset || (*entry.offset >= INT32_MIN && *entry.offset <= INT32_MAX), "offset is out of range");
             check(hex::isValid(entry.patch, true), "patch is missing or not valid hex");
             check(entry.expect.empty() || hex::isValid(entry.expect), "expect is not valid hex");

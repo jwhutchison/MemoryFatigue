@@ -20,10 +20,13 @@ int main(int argc, char* args[])
 
     void* address = const_cast<unsigned char*>(needle);
     if (argc > 1) {
-        char* base = static_cast<char*>(mmap(nullptr, 0x3000, PROT_READ, MAP_PRIVATE, open(args[1], O_RDONLY), 0));
+        int file = open(args[1], O_RDONLY);
+        char* base = static_cast<char*>(mmap(nullptr, 0x3000, PROT_READ, MAP_PRIVATE, file, 0));
         if (base == MAP_FAILED) return 1;
         mprotect(base + 0x1000, 0x1000, PROT_READ | PROT_EXEC);
         mprotect(base + 0x2000, 0x1000, PROT_READ | PROT_WRITE);
+        // A shared, read-only mapping can't be written by anyone, to test failed writes
+        if (getenv("UNWRITABLE_DATA")) mmap(base + 0x2000, 0x1000, PROT_READ, MAP_SHARED | MAP_FIXED, file, 0x2000);
         address = base;
     }
 

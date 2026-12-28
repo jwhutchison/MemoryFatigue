@@ -20,7 +20,7 @@ if(Python3_FOUND)
     target_link_options(target_nopie PRIVATE -no-pie)
 
     # One test per class, so that ctest can run them in parallel
-    foreach(name Reading Patching Patterns Finding Selecting Json Undo Elf Errors)
+    foreach(name Reading Patching Patterns Finding Selecting Json Undo Apply Elf Errors)
         add_test(
             NAME cli_${name}
             COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_cli.py ${name}

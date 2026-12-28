@@ -49,12 +49,12 @@ class CliTest(unittest.TestCase):
         process.address = int(process.stdout.readline(), 16)
         return process
 
-    def start_exe(self, path="fake.exe"):
+    def start_exe(self, path="fake.exe", **env):
         path = os.path.join(self.dir, path)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as file:
             file.write(fake_exe())
-        return self.start(TARGET, path)
+        return self.start(TARGET, path, **env)
 
     def fatigue(self, *args, code=0, **options):
         options.setdefault("input", b"")
@@ -323,6 +323,87 @@ class Undo(CliTest):
         self.fatigue("--undo", os.path.join(self.dir, "missing"), code=ERROR)
         self.fatigue("--undo", self.dir, code=ERROR)
         self.assertIn("line 1", self.fatigue("--undo", TARGET, code=ERROR))
+
+
+class Apply(CliTest):
+    HEADER = "format = 1\nname = Test\n[process]\nstatus = target\nmap = fake.exe\n"
+    FIRST = "[patch first]\npattern = A0 A1 A2\noffset = 1\nexpect = A1\npatch = 90 91\n"
+    SECOND = "[patch]\nsection = .data\naddress = 0x10\npatch = 92\n"
+
+    def file(self, *parts):
+        path = os.path.join(self.dir, "test.mfpatch")
+        with open(path, "w") as file:
+            file.write("".join(parts))
+        return path
+
+    def assert_refused(self, process, code, *parts):
+        before = self.memory(process, 0, 0x3000)
+        output = self.json("--apply", self.file(*parts), "-p", process.pid, code=code)
+        self.assertEqual(self.memory(process, 0, 0x3000), before)
+        self.assertEqual(self.undo_files(), [])
+        return output
+
+    def test_apply_and_undo(self):
+        for flags in ([], ["-P"]):
+            process = self.start_exe()
+            before = self.memory(process, 0, 0x3000)
+            expected = bytearray(before)
+            expected[0x1101:0x1103] = b"\x90\x91"
+            expected[0x2010] = 0x92
+            path = self.file(self.HEADER, self.FIRST, self.SECOND)
+            self.fatigue("--apply", path, "-p", process.pid, "--dry-run", *flags)
+            self.assertEqual(self.memory(process, 0, 0x3000), before)
+            output = self.json("--apply", path, "-p", process.pid, *flags)
+            self.assertEqual([patch["name"] for patch in output["patches"]], ["first", "2"])
+            self.assertEqual(self.memory(process, 0, 0x3000), expected)
+            self.fatigue("--undo", output["undoFile"], *flags)
+            self.assertEqual(self.memory(process, 0, 0x3000), before)
+
+    def test_process_from_file(self):
+        name = "t" + uuid.uuid4().hex[:12]  # unique, so that another test run can't match
+        exe = os.path.join(self.dir, "fake.exe")
+        with open(exe, "wb") as file:
+            file.write(fake_exe())
+        process = self.start(shutil.copy(TARGET, os.path.join(self.dir, name)), exe)
+        self.fatigue("--apply", self.file(self.HEADER.replace("target", name), self.FIRST))
+        self.assertEqual(self.memory(process, 0x1101, 2), b"\x90\x91")
+
+    def test_nothing_changes_if_one_patch_is_wrong(self):
+        process = self.start_exe()
+        for code, bad in (
+            (MISMATCH, self.SECOND + "expect = 12\n"),
+            (NOT_FOUND, self.SECOND.replace(".data", ".nope")),
+            (NOT_FOUND, "[patch]\npattern = 77 78\npatch = 00\n"),
+            (AMBIGUOUS, "[patch]\npattern = 11 11\npatch = 00\n"),
+            (MEMORY, self.SECOND.replace("0x10", "0x1000")),
+            (ERROR, "[patch]\naddress = 0x102\npatch = 00\n"),  # overlaps the first
+            (ERROR, "[patch]\naddress = 0x102\n"),
+        ):
+            with self.subTest(bad=bad):
+                self.assert_refused(process, code, self.HEADER, self.FIRST, bad)
+        output = self.assert_refused(process, MISMATCH, self.HEADER, self.FIRST, self.SECOND, "expect = 12\n")
+        self.assertIn("Patch 2", output["error"]["message"])
+        self.assertEqual(len(output["patches"]), 2)
+
+    def test_failed_write_is_rolled_back(self):
+        process = self.start_exe(UNWRITABLE_DATA="1")
+        output = self.assert_refused(process, MEMORY, self.HEADER, self.FIRST, self.SECOND)
+        self.assertIn("nothing was changed", output["error"]["message"])
+
+    def test_adjacent_patches_are_allowed(self):
+        process = self.start_exe()
+        path = self.file(self.HEADER, "[patch]\naddress = 0x100\npatch = 90\n[patch]\naddress = 0x101\npatch = 91\n")
+        self.fatigue("--apply", path, "-p", process.pid)
+        self.assertEqual(self.memory(process, 0x1100, 3), b"\x90\x91\xA2")
+
+    def test_undo_and_patch_files_are_not_mixed_up(self):
+        process = self.start_exe()
+        path = self.file(self.HEADER, self.FIRST)
+        undo = self.json("--apply", path, "-p", process.pid)["undoFile"]
+        self.fatigue("--undo", path, code=ERROR)
+        self.fatigue("--apply", undo, code=ERROR)
+        self.fatigue("--apply", path, "--patch", "90", code=USAGE)
+        self.fatigue("--apply", path, "--undo", undo, code=USAGE)
 
 
 class Errors(CliTest):

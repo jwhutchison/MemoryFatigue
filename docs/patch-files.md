@@ -2,8 +2,8 @@
 
 A small text format that describes how to find and change bytes in a process.
 
-**Status:** undo files use this format now. Applying a shared patch file from the CLI is not implemented yet, so
-details can still change.
+Apply one with `fatigue --apply <file>`. Every patch is located and checked before anything is written; if one doesn't
+fit, or a write fails, nothing is changed. A single undo file is saved for all of them. Patches in a file can't overlap.
 
 ```ini
 # Lines that start with # are comments

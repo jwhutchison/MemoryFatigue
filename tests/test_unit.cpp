@@ -167,6 +167,8 @@ TEST(patch_file_is_strict)
     rejects("address = 0x100", "address = 0x-1");
     rejects("address = 0x100", "address = 100z");
     rejects("address = 0x100", "address = 0x10000000000000000");
+    rejects("address = 0x100", "address = 0xFFFFFFFFFFFFFFFF");
+    rejects("match = 2", "match = 0x100000001");
     rejects("address = 0x100", "absolute = 0x100");
     rejects("match = 2", "match = 0");
     rejects("offset = -0x10", "offset = 0x100000000");

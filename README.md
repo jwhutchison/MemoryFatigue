@@ -39,6 +39,8 @@ When invoking the command you can specify the following:
   - `--read` - Read and display this many bytes
   - `--patch` - Write the specified hex bytes (see warning)
   - `--expect` - With `--patch`, only write if these bytes are there now (wildcards allowed)
+  - `--apply` - Apply all of the patches in a [patch file](docs/patch-files.md), or none if any of them doesn't fit.
+                The process options are optional with it, and override the ones in the file
   - `--undo` - Undo a patch with the undo file that was saved for it (see below)
   - `--show-maps` - Show a list of process maps for the pid and exit; value can be 'file', 'all', or filter text
                     If 'file', only maps associated with real files will be shown. If 'all', literally all
@@ -94,6 +96,12 @@ Read the ELF process headers from a loaded .so in the process:
 Patch only if the current byte is what you expect:
 
 ```fatigue -s "sekiro.exe" --pattern "C6 86 ?? ?? 00 00 ?? F3 0F 10 8E ?? ?? 00 00" --offset 6 --expect 01 --patch 00```
+
+Check whether a patch file would work, and then apply it:
+
+```fatigue --apply autoloot.mfpatch --dry-run```
+
+```fatigue --apply autoloot.mfpatch```
 
 ### Undo
 

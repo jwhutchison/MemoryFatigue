@@ -72,7 +72,7 @@ struct options {
     std::string map;
     std::string showMaps;
 
-    std::string section;
+    std::string section = ".text";
     long long address = -1;
     std::string pattern;
     int offset = 0;
@@ -81,6 +81,7 @@ struct options {
     std::string expect;
     std::string patch;
     std::string undo;
+    std::string apply;
 
     bool dryRun = false;
     bool interactive = false;
@@ -124,6 +125,8 @@ options parseArgs(int argc, char* args[])
         TCLAP::ValueArg<std::string> patchArg("", "patch", "Patch to apply at offset", false, "", "string", cmd);
         TCLAP::ValueArg<std::string> undoArg("", "undo", "Undo a patch, using the undo file that was saved for it", false, "", "file", cmd);
 
+        TCLAP::ValueArg<std::string> applyArg("", "apply", "Apply all of the patches in a patch file", false, "", "file", cmd);
+
         // Flags
         TCLAP::SwitchArg dryRunArg("d", "dry-run", "Dry run, don't apply patches", cmd);
         TCLAP::SwitchArg interactiveArg("i", "interactive", "Interactive mode, prompt before applying patches", cmd);
@@ -159,7 +162,7 @@ options parseArgs(int argc, char* args[])
             require(!opts.undo.empty(), "Undo needs a file");
             for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
                 &pidArg, &cmdlineArg, &statusNameArg, &mapArg, &showMapsArg, &sectionArg, &addressArg, &patternArg,
-                &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &noUndoArg
+                &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &applyArg, &noUndoArg
             }) {
                 require(!arg->isSet(), std::format("Undo can't be used with {}", arg->getName()));
             }
@@ -174,6 +177,20 @@ options parseArgs(int argc, char* args[])
         opts.map = mapArg.getValue();
 
         const int processArgs = (opts.pid > 0) + !opts.cmdline.empty() + !opts.statusName.empty();
+        // Patch files contain everything else, but the process can be overridden
+        opts.apply = applyArg.getValue();
+        if (applyArg.isSet()) {
+            require(!opts.apply.empty(), "Apply needs a file");
+            require(processArgs <= 1, "Only one of PID, status, or cmdline can be specified");
+            for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
+                &showMapsArg, &sectionArg, &addressArg, &patternArg, &matchArg, &offsetArg, &readArg, &expectArg, &patchArg
+            }) {
+                require(!arg->isSet(), std::format("Apply can't be used with {}", arg->getName()));
+            }
+            opts.verbose = opts.verbose || opts.interactive || opts.dryRun;
+            return opts;
+        }
+
         require(processArgs > 0, "At least one of PID, status, or cmdline must be specified");
         require(processArgs == 1, "Only one of PID, status, or cmdline can be specified");
 
@@ -258,22 +275,24 @@ std::vector<uint8_t> readBytes(const Region& region, ssize_t offset, size_t size
 
 // Undo
 
-/** Save what is needed to undo a patch, before applying it. Returns the path of the file. */
-std::string saveUndoFile(const Patch& patch, const std::string& processName)
+/** Save what is needed to undo patches, before applying them. Returns the path of the file. */
+std::string saveUndoFile(const std::vector<Patch>& patches, const std::string& processName)
 {
-    const pid_t pid = patch.region().pid;
+    const pid_t pid = patches.front().region().pid;
 
     PatchFile file;
-    file.name = std::format("Undo {} bytes in process {}", patch.patch().size(), pid);
+    file.name = std::format("Undo {} patch(es) in process {}", patches.size(), pid);
     file.process.pid = pid;
     file.process.startTime = proc::getStartTime(pid);
     file.process.bootId = proc::getBootId();
 
-    PatchFile::Entry entry;
-    entry.absolute = patch.region().start + patch.patchAddress();
-    entry.expect = hex::toPrettyHex(patch.patch().data(), patch.patch().size());
-    entry.patch = hex::toPrettyHex(patch.original().data(), patch.original().size());
-    file.patches.push_back(entry);
+    for (auto& patch : patches) {
+        PatchFile::Entry entry;
+        entry.absolute = patch.region().start + patch.patchAddress();
+        entry.expect = hex::toPrettyHex(patch.patch().data(), patch.patch().size());
+        entry.patch = hex::toPrettyHex(patch.original().data(), patch.original().size());
+        file.patches.push_back(entry);
+    }
     const std::string text = file.toString();
 
     // XDG state directory, for data that should persist but isn't important enough to back up
@@ -492,7 +511,8 @@ void runRead(const options& opts, const Patch& patch, json::Object& result)
     }
 }
 
-void runPatch(const options& opts, Patch& patch, bool isElf, const std::string& statusName, json::Object& result)
+/** Check that a patch can be applied, without changing anything */
+void checkPatch(const options& opts, const Patch& patch, json::Object& result)
 {
     if (!patch.isValid()) throw CliError(ExitCode::Memory, std::format("Can't patch {:#x}, it is not fully readable", patch.patchAddress()));
 
@@ -510,7 +530,11 @@ void runPatch(const options& opts, Patch& patch, bool isElf, const std::string& 
             ));
         }
     }
+}
 
+/** Apply every patch, or none of them if one fails */
+void applyPatches(const options& opts, std::vector<Patch>& patches, bool isElf, const std::string& statusName, json::Object& result)
+{
     result.add("dryRun", opts.dryRun);
     if (opts.dryRun) {
         logInfo("Dry run, exiting");
@@ -526,28 +550,43 @@ void runPatch(const options& opts, Patch& patch, bool isElf, const std::string& 
 
     // Save first, so that there is no moment where a patch is applied and can't be undone
     std::string undoFile;
-    if (!opts.noUndo) undoFile = saveUndoFile(patch, statusName);
+    if (!opts.noUndo) undoFile = saveUndoFile(patches, statusName);
 
-    if (!patch.apply()) throw CliError(ExitCode::Memory, "Failed to apply patch");
+    // Failed writes are logged
+    auto attempt = [](auto action) {
+        try { return action(); } catch (const std::runtime_error&) { return false; }
+    };
 
-    logInfo(std::format("Patch applied\n{}", patch.dumpPatch()));
+    for (size_t i = 0; i < patches.size(); i++) {
+        if (attempt([&] { return patches[i].apply(); })) {
+            logInfo(std::format("Patch applied\n{}", patches[i].dumpPatch()));
+            continue;
+        }
+
+        bool restored = true;
+        for (size_t j = i; j-- > 0;) restored = attempt([&] { return patches[j].restore(); }) && restored;
+
+        if (!restored) throw CliError(ExitCode::Memory, "Failed to apply patch, and FAILED TO RESTORE the ones before it. The process may be unstable");
+        std::error_code error;
+        if (!undoFile.empty()) std::filesystem::remove(undoFile, error); // we just made it, and nothing changed
+        throw CliError(ExitCode::Memory, patches.size() > 1 ? "Failed to apply patch, nothing was changed" : "Failed to apply patch");
+    }
+
     if (!undoFile.empty()) {
         result.add("undoFile", undoFile);
         if (!opts.json) std::cout << std::format("To undo: fatigue --undo '{}'", undoFile) << std::endl;
     }
 }
 
-void run(const options& opts, json::Object& result)
+struct Target {
+    pid_t pid;
+    std::string statusName;
+    /** Used to find the map, if the names the process has don't match */
+    std::string processName;
+};
+
+Target findProcess(const options& opts, json::Object& result)
 {
-    if (opts.ptrace) logInfo("Using PTRACE for memory access");
-    mem::setAccessMethod(opts.ptrace ? mem::AccessMethod::PTRACE : mem::AccessMethod::IO);
-
-    if (!opts.undo.empty()) return runUndo(opts, result);
-
-    /****************************************************
-     * Find the process
-     ****************************************************/
-
     const pid_t pid = proc::waitForProcess([&opts]() {
         if (opts.pid > 0) return opts.pid;
         if (!opts.statusName.empty()) return proc::getProcessIdByStatusName(opts.statusName);
@@ -560,45 +599,31 @@ void run(const options& opts, json::Object& result)
 
     const std::string statusName = proc::getStatusName(pid);
     const std::string cmdline = proc::getCmdline(pid);
-    // Used to find the map, if the names the process has don't match
-    const std::string processName = opts.pid > 0 ? statusName : opts.statusName + opts.cmdline;
 
     logInfo(std::format("Process ID:  {}", pid));
     logInfo(std::format("Status Name: {}", statusName));
     logInfo(std::format("Cmdline:     {}\n", cmdline));
     result.add("process", json::Object().add("pid", int64_t(pid)).add("name", statusName).add("cmdline", cmdline));
 
-    if (!opts.showMaps.empty()) return showMaps(opts, pid, result);
+    return {pid, statusName, opts.pid > 0 ? statusName : opts.statusName + opts.cmdline};
+}
 
-    // If no address or pattern, then we're done
-    if (opts.address < 0 && opts.pattern.empty()) {
-        result.add("action", "find-process");
-        logInfo("No pattern specified, exiting");
-        return;
-    }
-
-    result.add("action", opts.read > 0 ? "read" : !opts.patch.empty() ? "patch" : "search");
-
-    // Delay to allow process to start
+/** Delay to allow the process to start, and attach to it */
+void attachToTarget(const options& opts, const Target& target)
+{
     proc::wait(opts.delay);
+    attach(target.pid);
+    logInfo(std::format("Found and attached to {} ({})", target.processName, target.pid));
+}
 
-    attach(pid);
-    logInfo(std::format("Found and attached to {} ({})", processName, pid));
-
-    /****************************************************
-     * Find the location and perform the action
-     ****************************************************/
-
-    bool isElf = false;
-    const Region section = findSection(opts, pid, processName, isElf);
+/** Find the section and location that the options describe */
+Patch locate(const options& opts, const Target& target, bool& isElf, json::Object& result)
+{
+    const Region section = findSection(opts, target.pid, target.processName, isElf);
     result.add("region", json::Object()
         .add("name", section.name)
         .add("start", toHexAddress(section.start))
         .add("end", toHexAddress(section.end)));
-
-    if (opts.interactive) confirm(opts);
-
-    if (opts.address >= 0 && opts.offset != 0) logWarning("Ignoring offset for specified address");
 
     Patch patch;
     if (opts.address >= 0) {
@@ -615,11 +640,118 @@ void run(const options& opts, json::Object& result)
     result
         .add("offset", toHexAddress(patch.patchAddress()))
         .add("address", toHexAddress(section.start + patch.patchAddress()));
+    return patch;
+}
+
+void runApply(options opts, json::Object& result)
+{
+    result.add("action", "apply");
+
+    PatchFile file;
+    try {
+        file = PatchFile::load(opts.apply);
+    } catch (const std::exception& e) {
+        throw CliError(ExitCode::Error, std::format("Invalid patch file: {}", e.what()));
+    }
+    if (file.process.isExact()) throw CliError(ExitCode::Error, "This is an undo file, use --undo");
+    result.add("name", file.name);
+
+    if (opts.pid <= 0 && opts.statusName.empty() && opts.cmdline.empty()) {
+        opts.statusName = file.process.status;
+        opts.cmdline = file.process.cmdline;
+    }
+    if (opts.map.empty()) opts.map = file.process.map;
+
+    if (!file.name.empty()) logInfo(std::format("Applying {}", file.name));
+    const Target target = findProcess(opts, result);
+    attachToTarget(opts, target);
+
+    // Check everything before changing anything
+    std::vector<Patch> patches;
+    std::vector<std::string> names;
+    json::Array results;
+    bool isElf = false;
+
+    for (auto& entry : file.patches) {
+        const std::string name = entry.name.empty() ? std::to_string(patches.size() + 1) : entry.name;
+        json::Object entryResult;
+        entryResult.add("name", name);
+
+        options entryOpts = opts;
+        if (!entry.section.empty()) entryOpts.section = string::toLower(entry.section);
+        entryOpts.pattern = entry.pattern;
+        entryOpts.address = entry.address ? static_cast<long long>(*entry.address) : -1;
+        entryOpts.offset = entry.offset.value_or(0);
+        entryOpts.match = entry.match.value_or(0);
+        entryOpts.expect = entry.expect;
+        entryOpts.patch = entry.patch;
+
+        auto fail = [&](ExitCode code, const std::string& message) {
+            results.add(entryResult);
+            result.add("patches", results);
+            throw CliError(code, std::format("Patch {}: {}", name, message));
+        };
+
+        try {
+            logInfo(std::format("Patch {}", name));
+            const Patch patch = locate(entryOpts, target, isElf, entryResult);
+            checkPatch(entryOpts, patch, entryResult);
+
+            // The original bytes of one would depend on the other, so they couldn't be undone reliably
+            const uint64_t start = patch.region().start + patch.patchAddress();
+            for (size_t i = 0; i < patches.size(); i++) {
+                const uint64_t otherStart = patches[i].region().start + patches[i].patchAddress();
+                if (start < otherStart + patches[i].patch().size() && otherStart < start + patch.patch().size())
+                    throw CliError(ExitCode::Error, std::format("overlaps with patch {}", names[i]));
+            }
+            patches.push_back(patch);
+            names.push_back(name);
+        } catch (const CliError& e) {
+            fail(e.code, e.what());
+        } catch (const std::exception& e) {
+            fail(ExitCode::Memory, e.what());
+        }
+        results.add(entryResult);
+    }
+
+    result.add("patches", results);
+    applyPatches(opts, patches, isElf, target.statusName, result);
+}
+
+void run(const options& opts, json::Object& result)
+{
+    if (opts.ptrace) logInfo("Using PTRACE for memory access");
+    mem::setAccessMethod(opts.ptrace ? mem::AccessMethod::PTRACE : mem::AccessMethod::IO);
+
+    if (!opts.undo.empty()) return runUndo(opts, result);
+    if (!opts.apply.empty()) return runApply(opts, result);
+
+    const Target target = findProcess(opts, result);
+
+    if (!opts.showMaps.empty()) return showMaps(opts, target.pid, result);
+
+    // If no address or pattern, then we're done
+    if (opts.address < 0 && opts.pattern.empty()) {
+        result.add("action", "find-process");
+        logInfo("No pattern specified, exiting");
+        return;
+    }
+
+    result.add("action", opts.read > 0 ? "read" : !opts.patch.empty() ? "patch" : "search");
+
+    attachToTarget(opts, target);
+    if (opts.interactive) confirm(opts);
+    if (opts.address >= 0 && opts.offset != 0) logWarning("Ignoring offset for specified address");
+
+    bool isElf = false;
+    Patch patch = locate(opts, target, isElf, result);
 
     if (opts.read > 0) {
         runRead(opts, patch, result);
     } else if (!opts.patch.empty()) {
-        runPatch(opts, patch, isElf, statusName, result);
+        checkPatch(opts, patch, result);
+        std::vector<Patch> patches{patch};
+        applyPatches(opts, patches, isElf, target.statusName, result);
     } else if (opts.address >= 0) {
         logInfo(std::format("Address {:#x} in region {}", opts.address, patch.region().toString()));
     } else {
