@@ -46,12 +46,14 @@ When invoking the command you can specify the following:
   - `--read-as` - Read and display a [value](#values), e.g. `float`. Use `--count` for more than one, or for the most
                   characters of text
   - `--patch` - Write the specified hex bytes or [value](#values) (see warning)
+  - `--hook` - Run this code (hex bytes) instead of the bytes in `--expect`, for changes that need more room. See
+               [hooks](docs/patch-files.md#hooks). 64-bit only
   - `--scan` - Search all writable memory for hex bytes, a [value](#values), or a range (see below)
   - `--next` - Narrow down the results of a scan that was saved with `--results`, or go back a step with `--back`
   - `--find-pointers` - Find pointers that lead to an `--absolute` address, so that it can be found again after a
                        restart (see below)
   - `--check-pointers` - Keep the ones that still lead to the right place
-  - `--expect` - With `--patch`, only write if these bytes are there now (wildcards allowed)
+  - `--expect` - With `--patch` or `--hook`, only write if these bytes are there now (wildcards allowed)
   - `--apply` - Apply all of the patches in a [patch file](docs/patch-files.md), or none if any of them doesn't fit.
                 The process options are optional with it, and override the ones in the file
   - `--undo` - Undo a patch with the undo file that was saved for it (see below)
@@ -313,7 +315,6 @@ adds AddressSanitizer and UndefinedBehaviorSanitizer. The CLI tests need Python 
 ## TODO
 
 - Tools for other games (?)
-- Using Cheat Engine tables
 
 ## Credits
 

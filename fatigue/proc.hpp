@@ -164,6 +164,10 @@ namespace fatigue::proc {
      */
     bool attach(pid_t pid, std::string* error = nullptr);
     /**
+     * Threads of a process that attach has stopped, starting with the first one
+     */
+    std::vector<pid_t> getAttachedThreads(pid_t pid);
+    /**
      * Detach from a process using ptrace
      */
     bool detach(pid_t pid);

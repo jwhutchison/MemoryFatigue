@@ -18,6 +18,12 @@ unsigned char readExtraDuplicate();
 
 extern "C" __attribute__((noinline)) int answer() { return 42; }
 
+#ifdef __x86_64__
+// A place for hooks: mov eax, edi; add eax, 0x11223344; ret
+extern "C" int hooked(int);
+asm(".text\n.globl hooked\n.type hooked, @function\nhooked:\n.byte 0x89, 0xF8, 0x05, 0x44, 0x33, 0x22, 0x11, 0xC3\n.size hooked, 8\n");
+#endif
+
 namespace demo {
     __attribute__((noinline)) int add(int a, int b) { return a + b; }
 }
@@ -86,6 +92,9 @@ int main(int argc, char* args[])
         if (!asked) continue;
         asked = 0;
         printf("%d\n", demo::add(answer(), duplicate[0] - 0xB1 + readExtraDuplicate() - 0xB2));
+#ifdef __x86_64__
+        if (getenv("HOOKED")) printf("%d\n", hooked(1));
+#endif
         fflush(stdout);
     }
 }

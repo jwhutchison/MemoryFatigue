@@ -4,6 +4,7 @@
 #include <iterator>
 #include <set>
 #include <stdexcept>
+#include "hook.hpp"
 #include "PatchFile.hpp"
 #include "utils.hpp"
 #include "value.hpp"
@@ -110,6 +111,7 @@ namespace fatigue {
                     else if (key == "absolute") entry.absolute = parseNumber<uint64_t>(value);
                     else if (key == "expect") entry.expect = value;
                     else if (key == "patch") entry.patch = value;
+                    else if (key == "hook") entry.hook = value;
                     else known = false;
                 }
                 if (!known) throw std::invalid_argument(std::format("unknown setting '{}'", key));
@@ -175,7 +177,11 @@ namespace fatigue {
             check(!entry.match || (*entry.match >= 1 && *entry.match <= INT32_MAX), "match starts at 1, or is out of range");
             check(!entry.address || *entry.address <= INT64_MAX, "address is out of range");
             check(!entry.offset || (*entry.offset >= INT32_MIN && *entry.offset <= INT32_MAX), "offset is out of range");
-            check(hex::isValid(toHex(entry.patch), true), "patch is missing or not valid hex");
+            check(entry.patch.empty() != entry.hook.empty(), "needs either patch or hook");
+            check(entry.patch.empty() || hex::isValid(toHex(entry.patch), true), "patch is not valid hex");
+            check(entry.hook.empty() || hex::isValid(toHex(entry.hook), true), "hook is not valid hex");
+            check(entry.hook.empty() || !entry.absolute, "hook can't be used with absolute");
+            check(entry.hook.empty() || hex::split(toHex(entry.expect)).size() >= hook::JUMP_SIZE, "hook needs at least 5 bytes to expect, all of them are replaced");
             check(entry.expect.empty() || hex::isValid(toHex(entry.expect)), "expect is not valid hex");
         }
     }
@@ -222,6 +228,7 @@ namespace fatigue {
             addNumber("absolute", entry.absolute, true);
             add("expect", entry.expect);
             add("patch", entry.patch);
+            add("hook", entry.hook);
         }
         return out;
     }

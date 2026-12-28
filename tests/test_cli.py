@@ -843,6 +843,94 @@ class Pointers(CliTest):
         self.json("-p", process.pid, "--check-pointers", self.file + "nope", "--expect", "00", code=ERROR)
 
 
+@unittest.skipUnless(platform.machine() == "x86_64", "needs x86-64 code")
+class Hooks(CliTest):
+    ORIGINAL = "89 F8 05 44 33 22 11"
+    RESULT = 0x11223345
+    # imul eax, edi, 100; inc dword [rip + 5]; jmp past the variable; the variable
+    CODE = "6B C7 64 FF 05 02 00 00 00 EB 04 00 00 00 00"
+
+    def setUp(self):
+        super().setUp()
+        self.process = self.start(TARGET, HOOKED="1")
+        self.at = ("-p", self.process.pid, "--symbol", "hooked")
+
+    def call(self):
+        self.process.send_signal(signal.SIGUSR1)
+        self.assertEqual(self.process.stdout.readline(), "42\n")
+        return int(self.process.stdout.readline())
+
+    def bytes(self):
+        return self.json(*self.at, "--read", 7)["bytes"]
+
+    def test_hook_and_undo(self):
+        original = self.bytes()
+        for count in range(1, 4):
+            self.assertEqual(self.call(), self.RESULT)
+            output = self.json(*self.at, "--expect", self.ORIGINAL, "--hook", self.CODE, "--yes")
+            self.assertEqual(output["action"], "hook")
+            self.assertTrue(output["patch"].endswith("9090"))
+            for _ in range(count):
+                self.assertEqual(self.call(), 100)
+            variable = int(output["hook"]["address"], 16) + 11
+            self.assertEqual(self.json("-p", self.process.pid, "--absolute", hex(variable), "--read-as", "int32")["values"], [count])
+            self.json(*self.at, "--expect", self.ORIGINAL, "--hook", self.CODE, "--yes", code=MISMATCH)  # twice
+            self.fatigue("--undo", output["undoFile"])
+            self.assertEqual(self.bytes(), original)
+        self.assertEqual(self.call(), self.RESULT)
+
+    def test_nothing_changes(self):
+        before = self.fatigue("-p", self.process.pid, "--show-maps", "all", "--yes")
+        hook = (*self.at, "--hook", self.CODE)
+        dry = self.json(*hook, "--expect", self.ORIGINAL, "--dry-run")
+        self.assertIn("address", dry["hook"])
+        self.json(*hook, "--expect", self.ORIGINAL, code=CANCELLED)
+        self.json(*hook, "--expect", "90 90 90 90 90", "--yes", code=MISMATCH)
+        self.json(*hook, code=USAGE)
+        self.json(*hook, "--expect", "89 F8 05 44", code=USAGE)
+        self.json(*hook, "--expect", self.ORIGINAL, "--patch", "90", code=USAGE)
+        self.json(*self.at, "--hook", "9?", "--expect", self.ORIGINAL, code=USAGE)
+        self.assertEqual(self.fatigue("-p", self.process.pid, "--show-maps", "all", "--yes"), before)
+        self.assertEqual(self.undo_files(), [])
+        self.assertEqual(self.call(), self.RESULT)
+
+    def test_no_undo_file_no_hook(self):
+        before = self.fatigue("-p", self.process.pid, "--show-maps", "all", "--yes")
+        os.mkdir(self.state)
+        with open(os.path.join(self.state, "fatigue"), "w"):
+            pass  # a file where the folder should be
+        self.json(*self.at, "--expect", self.ORIGINAL, "--hook", self.CODE, "--yes", code=ERROR)
+        self.assertEqual(self.fatigue("-p", self.process.pid, "--show-maps", "all", "--yes"), before)
+        self.assertEqual(self.call(), self.RESULT)
+
+    def test_patch_file(self):
+        path = os.path.join(self.dir, "hook.mfpatch")
+        first = self.json("-p", self.process.pid, "--symbol", "answer", "--read", 1)["bytes"]
+        text = ("format = 1\n[process]\nstatus = target\n[patch one]\nsymbol = hooked\n"
+                f"expect = {self.ORIGINAL.replace('44 33', '?? ??')}\nhook = {self.CODE}\n"
+                "[patch two]\nsymbol = answer\noffset = 0\n"
+                f"expect = {first}\npatch = {first}\n")
+        with open(path, "w") as file:
+            file.write(text)
+        self.json("--apply", path, "-p", self.process.pid, "--dry-run")
+        self.assertEqual(self.call(), self.RESULT)
+        output = self.json("--apply", path, "-p", self.process.pid, "--yes")
+        self.assertIn("hook", output["patches"][0])
+        self.assertEqual(self.call(), 100)
+        self.fatigue("--undo", output["undoFile"])
+        self.assertEqual(self.call(), self.RESULT)
+        for bad in (text.replace("hook = ", "patch = 90\nhook = "), text.replace("89 F8 05 ?? ?? 22 11", "89 F8"),
+                    text.replace(f"hook = {self.CODE}\n", ""), text.replace("hook = 6B", "hook = ??")):
+            with open(path, "w") as file:
+                file.write(bad)
+            self.json("--apply", path, "-p", self.process.pid, "--yes", code=ERROR)
+        self.assertEqual(self.call(), self.RESULT)
+
+    def test_32_bit(self):
+        process = self.start_exe(magic=0x10B)
+        self.json("-p", process.pid, "-m", "fake.exe", "--address", 0x100, "--expect", "A0 A1 A2 A3 A4", "--hook", "90", code=ERROR)
+
+
 class Errors(CliTest):
     def test_missing_process(self):
         self.assertIn("does not exist", self.fatigue("-p", 999999999, "--address", 0, "--read", 1, code=PROCESS_NOT_FOUND))
