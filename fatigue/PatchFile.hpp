@@ -33,9 +33,10 @@ namespace fatigue {
         struct Entry {
             std::string name;
 
-            /** Location by pattern, or by address relative to the start of the section */
+            /** Location by pattern, symbol, or address relative to the start of the section */
             std::string section;
             std::string pattern;
+            std::string symbol;
             std::optional<int64_t> match;
             std::optional<int64_t> offset;
             std::optional<uint64_t> address;

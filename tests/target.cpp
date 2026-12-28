@@ -1,7 +1,8 @@
 // A process for the CLI tests to inspect
-// Prints the address of its data, and waits to be killed
+// Prints the address of its data, and waits to be killed. Prints answer() for every SIGUSR1
 // If given a file, it is mapped like Wine maps an executable: headers (r--), .text (r-x), .data (rw-)
 
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -10,6 +11,17 @@
 #include <unistd.h>
 
 volatile unsigned char needle[16] = {0xDE, 0xAD, 0xBE, 0xEF, 0x13, 0x37, 0xCA, 0xFE, 1, 2, 3, 4, 5, 6, 7, 8};
+
+static volatile unsigned char duplicate[4] = {0xB1, 0xB1, 0xB1, 0xB1};
+unsigned char readExtraDuplicate();
+
+extern "C" __attribute__((noinline)) int answer() { return 42; }
+
+namespace demo {
+    __attribute__((noinline)) int add(int a, int b) { return a + b; }
+}
+
+static volatile sig_atomic_t asked = 0;
 
 int main(int argc, char* args[])
 {
@@ -30,7 +42,23 @@ int main(int argc, char* args[])
         address = base;
     }
 
+
+    // Block the signal except while waiting, so that it can't arrive between checking and waiting
+    sigset_t blocked, waiting;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &blocked, &waiting);
+    signal(SIGUSR1, [](int) { asked = 1; });
+
+    // The tests start as soon as they see this, so everything has to be ready
     printf("%p\n", address);
     fflush(stdout);
-    for (;;) pause();
+
+    for (;;) {
+        sigsuspend(&waiting);
+        if (!asked) continue;
+        asked = 0;
+        printf("%d\n", demo::add(answer(), duplicate[0] - 0xB1 + readExtraDuplicate() - 0xB2));
+        fflush(stdout);
+    }
 }

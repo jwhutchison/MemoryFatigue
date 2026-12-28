@@ -238,6 +238,28 @@ TEST(attach_stops_every_thread)
     }
 }
 
+TEST(attach_explains_that_something_else_is_attached)
+{
+    Counter counter;
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    pid_t other = fork();
+    if (other == 0) {
+        const char ok = proc::attach(counter.pid) ? 'y' : 'n';
+        if (write(ready[1], &ok, 1) != 1) _exit(1);
+        for (;;) pause();
+    }
+    char ok = 'n';
+    CHECK(read(ready[0], &ok, 1) == 1 && ok == 'y');
+    std::string error;
+    CHECK(!proc::attach(counter.pid, &error));
+    CHECK(error.contains(std::format("process {} ", other)));
+    kill(other, SIGKILL);
+    waitpid(other, nullptr, 0);
+    close(ready[0]);
+    close(ready[1]);
+}
+
 TEST(process_resumes_if_we_exit_without_detaching)
 {
     Counter counter;

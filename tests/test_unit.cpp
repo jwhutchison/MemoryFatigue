@@ -139,6 +139,13 @@ TEST(patch_file_round_trip)
     CHECK(PatchFile::parse(replaced(text, "\nname", "\r\nname")).name == file.name);
 }
 
+TEST(patch_file_symbol)
+{
+    PatchFile file = PatchFile::parse("format = 1\n[process]\nstatus = a\n[patch]\nsymbol = demo::add(int, int)+0x4\noffset = 2\npatch = 90\n");
+    CHECK(file.patches.at(0).symbol == "demo::add(int, int)+0x4");
+    CHECK(PatchFile::parse(file.toString()).patches.at(0).symbol == file.patches.at(0).symbol);
+}
+
 TEST(patch_file_is_strict)
 {
     const std::string good = replaced(PATCH_FILE, "0?", "00");
@@ -170,6 +177,8 @@ TEST(patch_file_is_strict)
     rejects("address = 0x100", "address = 0xFFFFFFFFFFFFFFFF");
     rejects("match = 2", "match = 0x100000001");
     rejects("address = 0x100", "absolute = 0x100");
+    rejects("address = 0x100", "symbol = main\naddress = 1");
+    rejects("section = .text\npattern = C6 86 ?? ??", "section = .text\nsymbol = main");
     rejects("match = 2", "match = 0");
     rejects("offset = -0x10", "offset = 0x100000000");
     rejects("C6 86", "?? 86");

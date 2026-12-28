@@ -2,7 +2,9 @@
 
 import json
 import os
+import platform
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -160,11 +162,11 @@ class Finding(CliTest):
         self.assertNotIn("libc.so_Data", output.split("in region")[1])
 
     def test_long_name(self):
-        name = "a_name_longer_than_15_characters"
+        name = f"t{uuid.uuid4().hex[:12]}_longer_than_15"  # unique, so that another test run can't match
         process = self.start(shutil.copy(TARGET, os.path.join(self.dir, name)))
         for find in (["-p", process.pid], ["-s", name], ["-c", self.dir]):
             with self.subTest(find=find[0]):
-                self.assertIn("7F 45 4C 46", self.fatigue(*find, "--address", 0, "--read", 4))
+                self.assertIn("7F 45 4C 46", self.fatigue(*find, "--section", "header", "--address", 0, "--read", 4))
 
     def test_show_maps_ignores_case(self):
         self.assertIn("ELDEN RING/fake.exe", self.fatigue("-p", self.start_exe("ELDEN RING/fake.exe").pid, "--show-maps", "elden RING"))
@@ -183,21 +185,111 @@ class Elf(CliTest):
         for target in (TARGET, TARGET_NOPIE):
             with self.subTest(target=target):
                 process = self.start(target)
-                output = self.fatigue("-p", process.pid, "--pattern", "DE AD BE EF 13 37 CA FE")
+                output = self.fatigue("-p", process.pid, "--section", "loaded", "--pattern", "DE AD BE EF 13 37 CA FE")
                 start = int(output.split("Loaded Regions 0x")[1].split("-")[0], 16)
                 self.assertIn(f"{process.address - start:#x}:", output)
+
+    def test_sections(self):
+        for target in (TARGET, TARGET_NOPIE):
+            with self.subTest(target=target):
+                process = self.start(target)
+                sections = {section["name"]: section for section in self.json("-p", process.pid, "--show-sections")["sections"]}
+                self.assertLessEqual({".text", ".data", ".bss", ".rodata"}, set(sections))
+                self.assertTrue(int(sections[".data"]["start"], 16) <= process.address < int(sections[".data"]["end"], 16))
+                output = self.json("-p", process.pid, "--section", "data", "--pattern", "DE AD BE EF 13 37 CA FE", "--read", 8)
+                self.assertEqual(int(output["address"], 16), process.address)
+                # .text is the default, like for PE
+                self.json("-p", process.pid, "--pattern", "DE AD BE EF 13 37 CA FE", code=NOT_FOUND)
+                self.json("-p", process.pid, "--section", ".nope", "--address", 0, code=NOT_FOUND)
+
+    def test_symbols(self):
+        for target in (TARGET, TARGET_NOPIE):
+            with self.subTest(target=target):
+                process = self.start(target)
+                output = self.json("-p", process.pid, "--symbol", "needle", "--read", 4)
+                self.assertEqual((int(output["address"], 16), output["bytes"]), (process.address, "DEADBEEF"))
+                for args in (["--symbol", "needle+0x4"], ["--symbol", "needle", "--offset", 4], ["--symbol", "needle+6", "--offset", -2]):
+                    self.assertEqual(self.json("-p", process.pid, *args, "--read", 2)["bytes"], "1337")
+                by_name = self.json("-p", process.pid, "--symbol", "demo::add(int, int)")
+                self.assertEqual(by_name["region"]["name"], ".text")
+                self.assertEqual(self.json("-p", process.pid, "--symbol", "_ZN4demo3addEii")["address"], by_name["address"])
+                listed = self.json("-p", process.pid, "--show-symbols", "DEMO::")["symbols"]
+                self.assertIn("demo::add(int, int)", [symbol.get("demangled") for symbol in listed])
+                self.json("-p", process.pid, "--symbol", "nope", code=NOT_FOUND)
+                self.json("-p", process.pid, "--symbol", "needle+0x7FFFFFF0", code=MEMORY)
+                self.json("-p", process.pid, "--symbol", "needle+1z", code=USAGE)
+
+    def test_symbols_in_libraries(self):
+        process = self.start(TARGET)
+        output = self.json("-p", process.pid, "-m", "libc.so", "--symbol", "puts")
+        self.assertEqual(output["region"]["name"], ".text")
+        self.json("-p", process.pid, "-m", "libc.so", "--section", "header", "--address", 0, "--read", 4)
+
+    def test_ambiguous_symbols(self):
+        process = self.start(TARGET)
+        output = self.json("-p", process.pid, "--symbol", "duplicate", "--patch", "00", "--yes", code=AMBIGUOUS)
+        self.assertEqual(output["matchCount"], 2)
+        values = {self.json("-p", process.pid, "--symbol", "duplicate", "--match", n, "--read", 1)["bytes"] for n in (1, 2)}
+        self.assertEqual(values, {"B1", "B2"})
+        self.json("-p", process.pid, "--symbol", "duplicate", "--match", 3, "--read", 1, code=NOT_FOUND)
+
+    @unittest.skipUnless(platform.machine() == "x86_64", "the patch is x86 code")
+    def test_patched_code_runs(self):
+        def ask(process):
+            process.send_signal(signal.SIGUSR1)
+            return process.stdout.readline().strip()
+
+        for target in (TARGET, TARGET_NOPIE):
+            for flags in ([], ["-P"]):
+                with self.subTest(target=target, flags=flags):
+                    process = self.start(target)
+                    self.assertEqual(ask(process), "42")
+                    # mov eax, 43; ret
+                    path = os.path.join(self.dir, "answer.mfpatch")
+                    with open(path, "w") as file:
+                        file.write("format = 1\n[process]\nstatus = target\n[patch]\nsymbol = answer\npatch = B8 2B 00 00 00 C3\n")
+                    undo = self.json("--apply", path, "-p", process.pid, "--yes", *flags)["undoFile"]
+                    self.assertEqual(ask(process), "43")
+                    self.fatigue("--undo", undo, *flags)
+                    self.assertEqual(ask(process), "42")
+
+    def test_file_that_changed(self):
+        path = shutil.copy(TARGET, os.path.join(self.dir, "program"))
+        process = self.start(path)
+        os.unlink(path)
+        for replacement in (None, TARGET_NOPIE):
+            if replacement:
+                shutil.copy(replacement, path)
+            output = self.json("-p", process.pid, "--symbol", "needle", "--read", 1, code=NOT_FOUND)
+            self.assertIn("changed" if replacement else "open", output["error"]["message"])
+            self.json("-p", process.pid, "--section", "loaded", "--pattern", "DE AD BE EF 13 37 CA FE")
+
+    def test_damaged_file(self):
+        """Damage the section headers, which aren't in memory, so the file still looks like the same one"""
+        path = shutil.copy(TARGET, os.path.join(self.dir, "program"))
+        with open(path, "rb") as file:
+            original = file.read()
+        start, = struct.unpack_from("<Q", original, 0x28)
+        process = self.start(path)
+        os.unlink(path)  # the running file can't be written
+        for junk in (b"\xFF" * (len(original) - start), b"\x00" * (len(original) - start), b""):
+            with open(path, "wb") as file:
+                file.write(original[:start] + junk)
+            for args in (["--show-sections"], ["--show-symbols", "e"], ["--symbol", "needle"]):
+                result = subprocess.run([FATIGUE, "-p", str(process.pid), *args], capture_output=True, timeout=30)
+                self.assertIn(result.returncode, (OK, NOT_FOUND, MEMORY), result)
 
 
     def test_patching_needs_confirmation(self):
         process = self.start(TARGET)
-        find = ("-p", process.pid, "--pattern", "DE AD BE EF 13 37 CA FE", "--patch", "90")
+        find = ("-p", process.pid, "--section", "data", "--pattern", "DE AD BE EF 13 37 CA FE", "--patch", "90")
         self.assertEqual(self.json(*find, code=CANCELLED)["error"]["code"], "cancelled")
         self.fatigue(*find, code=CANCELLED)
         self.fatigue(*find, code=CANCELLED, input=b"n\n")
         self.assertEqual(self.memory(process, 0, 2), b"\xDE\xAD")
         self.fatigue(*find, input=b"y\n")
         self.assertEqual(self.memory(process, 0, 2), b"\x90\xAD")
-        self.fatigue("-p", process.pid, "--pattern", "90 AD BE EF 13 37 CA FE", "--patch", "91", "--yes")
+        self.fatigue("-p", process.pid, "--section", "data", "--pattern", "90 AD BE EF 13 37 CA FE", "--patch", "91", "--yes")
         self.assertEqual(self.memory(process, 0, 2), b"\x91\xAD")
 
 
@@ -406,6 +498,15 @@ class Apply(CliTest):
         self.fatigue("--apply", path, "--undo", undo, code=USAGE)
 
 
+class Sections(CliTest):
+    def test_show_pe_sections(self):
+        process = self.start_exe()
+        sections = self.json("-p", process.pid, "-m", "fake.exe", "--show-sections")["sections"]
+        self.assertEqual([section["name"] for section in sections], [".text", ".data"])
+        self.assertEqual(int(sections[0]["start"], 16), process.address + 0x1000)
+        self.json("-p", process.pid, "-m", "fake.exe", "--symbol", "main", code=NOT_FOUND)
+
+
 class Errors(CliTest):
     def test_missing_process(self):
         self.assertIn("does not exist", self.fatigue("-p", 999999999, "--address", 0, "--read", 1, code=PROCESS_NOT_FOUND))
@@ -414,7 +515,8 @@ class Errors(CliTest):
         for args in (["--address", "12x"], ["--address", "-5"], ["--address", ""], ["--pattern", "AA", "--offset", "x"],
                      ["--address", 0, "--read", 0], ["--read", 1], ["--address", 0, "--expect", "90"],
                      ["--address", 0, "--match", 1], ["--pattern", "AA", "--match", 0], ["--pattern", "?? AA"],
-                     ["--undo", "x"], ["--json", "-i"], ["--nope"]):
+                     ["--address", 0, "--symbol", "x"], ["--symbol", "x", "--section", "data"], ["--show-sections", "--address", 0],
+                     ["--show-symbols", ""], ["--undo", "x"], ["--json", "-i"], ["--nope"]):
             with self.subTest(args=args):
                 self.fatigue("-p", os.getpid(), *args, code=USAGE)
 

@@ -7,6 +7,7 @@
 #include "proc.hpp"
 #include "pe.hpp"
 #include "elf.hpp"
+#include "ElfFile.hpp"
 #include "Patch.hpp"
 #include "PatchFile.hpp"
 #include "json.hpp"

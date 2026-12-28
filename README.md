@@ -2,8 +2,8 @@
 
 General purpose memory pattern and patch utility for Linux. Will work with any process that can be
 read or modified via `/proc/pid`, but primarily was developed to make memory patching Windows games
-running in Linux easier and more consistent. The library has rudimentary support for Elf executables,
-but YMMV.
+running in Linux easier and more consistent. Native (64-bit Elf) processes are supported too, including looking up
+functions and variables by name.
 
 IMPORTANT: This software can be used to read and write memory of active processes. This could be dangerous.
 Authors and maintainers of this software are not responsible for any damage you may do to your system or software.
@@ -14,9 +14,8 @@ SEE LICENSE
 There is a simple CLI command to make one off memory patches or to dry-run finding processes by various
 names. Download from releases and run `fatigue --help` for usage.
 
-IMPORTANT: This CLI tool, in its current form at least, is meant to work with PE processes in Linux memory
-(e.g. Windows games running in Wine). It has _rudimentary_, _experimental_ support for Elf processes, but
-NO PARTICULAR RESULT IS GUARANTEED. Patching an Elf process asks for confirmation, unless you use `--yes`.
+This CLI tool works with PE files in Linux memory (e.g. Windows games running in Wine) and native 64-bit Elf files.
+Patching Elf files is still experimental, so it asks for confirmation unless you use `--yes`.
 
 When invoking the command you can specify the following:
 
@@ -28,12 +27,14 @@ When invoking the command you can specify the following:
                       Useful for accessing dll or so files, or if the process name is wildly different
 - Address & Pattern
   - `--section` - Memory section to use, usually '.text' or '.data' (defaults to '.text')
-                  Note: 'map' or 'header' can be used here _for read only_ to read the process headers
+                  Note: 'map' or 'header' can be used here _for read only_ to read the process headers.
+                  For Elf files, 'loaded' is everything from the first to the last section
   - `--address` - Use this exact address, relative to the start of the section (cannot be combined with pattern).
                   Decimal or hex (`0x73cece`)
   - `--pattern` - Search for a given memory pattern in the section (see examples)
-  - `--offset` - Offset in bytes from the pattern to read or patch, can be negative (only applies with pattern)
-  - `--match` - Which match to use if the pattern is found more than once, starting at 1. Without it, a patch is
+  - `--symbol` - Use a function or variable by name, optionally with an offset, e.g. `main+0x10` (Elf only)
+  - `--offset` - Offset in bytes from the pattern or symbol to read or patch, can be negative
+  - `--match` - Which match to use if the pattern or symbol is found more than once, starting at 1. Without it, a patch is
                 refused if there is more than one match
 - Actions (may choose one)
   - `--read` - Read and display this many bytes
@@ -46,6 +47,8 @@ When invoking the command you can specify the following:
                     If 'file', only maps associated with real files will be shown. If 'all', literally all
                     maps, including psuedo and anonymous maps will be shown (you probably don't want this).
                     Any other text will filter to show only maps with names containing that text.
+  - `--show-sections` - Show the sections of the process, or of the file chosen with `--map`
+  - `--show-symbols` - Show functions and variables with names that contain this text (Elf only)
 - Flags
   - `-d` or `--dry-run` - Will display information about the address and patch to be applied without actually writing it
   - `-i` or `--interactive` - Will prompt you to continue before searching and patching (gives you an opportunity to abort)
@@ -97,11 +100,24 @@ Patch only if the current byte is what you expect:
 
 ```fatigue -s "sekiro.exe" --pattern "C6 86 ?? ?? 00 00 ?? F3 0F 10 8E ?? ?? 00 00" --offset 6 --expect 01 --patch 00```
 
+Find a function in a library that a native process uses, and read the start of it:
+
+```fatigue -p 17770 --map libc.so --show-symbols put```
+
+```fatigue -p 17770 --map libc.so --symbol puts --read 16```
+
 Check whether a patch file would work, and then apply it:
 
 ```fatigue --apply autoloot.mfpatch --dry-run```
 
 ```fatigue --apply autoloot.mfpatch```
+
+### Elf sections and symbols
+
+These are read from the file on disk, because they usually aren't in memory. The file is compared with the process
+first, and refused if it was replaced since the process started (e.g. by an update); `--section loaded` still works
+then. Stripped files only have the symbols that other files can use, and may have none at all. C++ functions can be
+given by their full readable name, like `demo::add(int, int)`.
 
 ### Undo
 
@@ -115,7 +131,7 @@ the [patch file format](docs/patch-files.md).
 `--json` prints a single object to stdout. Warnings and errors may also be printed to stderr. `ok` is always there; if
 it is false there is an `error` with a `code` and `message`, along with anything that was found before the error.
 Addresses are hex strings: `address` is absolute, `offset` and `matches` are relative to the start of `region`. At most
-100 matches are listed, but `matchCount` is the real number.
+100 matches or symbols are listed, but `matchCount` or `symbolCount` is the real number.
 
 ```json
 {"process":{"pid":523340,"name":"sekiro.exe","cmdline":"..."},"action":"read","region":{"name":".text","start":"0x140001000","end":"0x142a00000"},"offset":"0x100","address":"0x140001100","size":2,"bytes":"A0A1","ok":true}
@@ -130,8 +146,8 @@ Addresses are hex strings: `address` is absolute, `offset` and `matches` are rel
 | 2 | `usage` | Invalid arguments |
 | 3 | `process_not_found` | No such process, or it has exited |
 | 4 | `attach_failed` | Not allowed to attach to the process |
-| 5 | `not_found` | Map, section, or pattern not found |
-| 6 | `ambiguous` | Pattern found more than once, use `--match` |
+| 5 | `not_found` | Map, section, symbol, or pattern not found |
+| 6 | `ambiguous` | Pattern or symbol found more than once, use `--match` |
 | 7 | `mismatch` | The bytes are not what `--expect` or the undo file says |
 | 8 | `memory` | Memory can't be read or written, or is out of bounds |
 | 9 | `cancelled` | Not confirmed |

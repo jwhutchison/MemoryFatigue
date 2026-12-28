@@ -101,6 +101,7 @@ namespace fatigue {
                     Entry& entry = file.patches.back();
                     if (key == "section") entry.section = value;
                     else if (key == "pattern") entry.pattern = value;
+                    else if (key == "symbol") entry.symbol = value;
                     else if (key == "match") entry.match = parseNumber<int64_t>(value);
                     else if (key == "offset") entry.offset = parseNumber<int64_t>(value);
                     else if (key == "address") entry.address = parseNumber<uint64_t>(value);
@@ -147,13 +148,13 @@ namespace fatigue {
                 if (!ok) throw std::invalid_argument(std::format("patch {}: {}", entry.name.empty() ? std::to_string(i + 1) : entry.name, message));
             };
 
-            const bool hasPattern = !entry.pattern.empty();
-            check(hasPattern + entry.address.has_value() + entry.absolute.has_value() == 1, "needs exactly one of pattern, address or absolute");
+            const bool hasPattern = !entry.pattern.empty(), hasSymbol = !entry.symbol.empty();
+            check(hasPattern + hasSymbol + entry.address.has_value() + entry.absolute.has_value() == 1, "needs exactly one of pattern, symbol, address or absolute");
             check(entry.absolute.has_value() == process.isExact(), "absolute must be used with pid, and only with pid");
-            check(entry.section.empty() || !entry.absolute, "section can't be used with absolute");
+            check(entry.section.empty() || (!entry.absolute && !hasSymbol), "section can't be used with symbol or absolute");
             check(!hasPattern || hex::isValid(entry.pattern), "pattern is not valid hex");
             check(!entry.pattern.starts_with('?'), "pattern can't start with a wildcard");
-            check(hasPattern || (!entry.match && !entry.offset), "match and offset need a pattern");
+            check(hasPattern || hasSymbol || (!entry.match && !entry.offset), "match and offset need a pattern or symbol");
             check(!entry.match || (*entry.match >= 1 && *entry.match <= INT32_MAX), "match starts at 1, or is out of range");
             check(!entry.address || *entry.address <= INT64_MAX, "address is out of range");
             check(!entry.offset || (*entry.offset >= INT32_MIN && *entry.offset <= INT32_MAX), "offset is out of range");
@@ -196,6 +197,7 @@ namespace fatigue {
             out += entry.name.empty() ? "\n[patch]\n" : std::format("\n[patch {}]\n", entry.name);
             add("section", entry.section);
             add("pattern", entry.pattern);
+            add("symbol", entry.symbol);
             addNumber("match", entry.match);
             addNumber("offset", entry.offset);
             addNumber("address", entry.address, true);

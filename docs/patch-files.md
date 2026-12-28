@@ -43,10 +43,10 @@ One for each change.
 
 | Setting | Meaning |
 |---|---|
-| `section` | Defaults to `.text` |
-| `pattern` or `address` | Where to patch. Exactly one is required. `address` is relative to the start of the section |
-| `match` | Which match to use, starting at 1. Without it, the pattern must have exactly one match |
-| `offset` | Offset from the pattern, can be negative |
+| `section` | Defaults to `.text`. Not used with `symbol` |
+| `pattern`, `symbol`, or `address` | Where to patch. Exactly one is required. `symbol` is a function or variable in an Elf file, like `--symbol`. `address` is relative to the start of the section |
+| `match` | Which match to use, starting at 1. Without it, there must be exactly one |
+| `offset` | Offset from the pattern or symbol, can be negative |
 | `expect` | Bytes that must be there now, wildcards allowed. Recommended |
 | `patch` | Bytes to write. Required |
 

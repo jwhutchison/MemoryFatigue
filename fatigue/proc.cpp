@@ -415,6 +415,11 @@ namespace fatigue::proc {
                     exited.insert(tid);
                     continue;
                 }
+                const pid_t tracer = atoi(getStatus(pid)["TracerPid"].c_str());
+                if (error == EPERM && tracer > 0) return fail(std::format(
+                    "Failed to attach to process {}: process {} ({}) is already attached to it",
+                    pid, tracer, getStatusName(tracer)
+                ));
                 return fail(std::format(
                     "Failed to attach to process {}: {}{}", pid, strerror(error),
                     error == EPERM && geteuid() != 0 && isPtraceRestricted()

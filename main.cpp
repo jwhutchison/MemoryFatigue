@@ -71,10 +71,13 @@ struct options {
     std::string statusName;
     std::string map;
     std::string showMaps;
+    std::string showSymbols;
+    bool showSections = false;
 
     std::string section = ".text";
     long long address = -1;
     std::string pattern;
+    std::string symbol;
     int offset = 0;
     int match = 0; // starts at 1, 0 if not specified
     int read = -1;
@@ -112,12 +115,16 @@ options parseArgs(int argc, char* args[])
         TCLAP::ValueArg<std::string> mapArg("m", "map", "Find the process map by name (whole or part, if different from status name)", false, "", "string", cmd);
         TCLAP::ValueArg<std::string> showMapsArg("", "show-maps", "List all process maps; filter by name, 'file', 'all'", false, "", "string", cmd);
 
+        TCLAP::SwitchArg showSectionsArg("", "show-sections", "List the sections of the map", cmd);
+        TCLAP::ValueArg<std::string> showSymbolsArg("", "show-symbols", "List functions and variables of the map with names that contain this text (ELF only)", false, "", "string", cmd);
+
         // Location options
-        TCLAP::ValueArg<std::string> sectionArg("", "section", "Section name to search for pattern (default '.text')", false, ".text", "string", cmd);
+        TCLAP::ValueArg<std::string> sectionArg("", "section", "Section name to search for pattern (default '.text'); 'loaded' for all sections of an ELF file", false, ".text", "string", cmd);
         TCLAP::ValueArg<std::string> addressArg("", "address", "Address relative to the start of the section, decimal or 0x hex (skip pattern search)", false, "", "int", cmd);
         TCLAP::ValueArg<std::string> patternArg("", "pattern", "Pattern to search for in section", false, "", "string", cmd);
-        TCLAP::ValueArg<int> matchArg("", "match", "Which match to use if there is more than one for the pattern, starting at 1 (required to patch)", false, 0, "int", cmd);
-        TCLAP::ValueArg<std::string> offsetArg("", "offset", "Offset from pattern to patch, decimal or 0x hex (default 0)", false, "0", "int", cmd);
+        TCLAP::ValueArg<std::string> symbolArg("", "symbol", "Function or variable to use as the location, optionally with an offset, e.g. 'main+0x10' (ELF only)", false, "", "string", cmd);
+        TCLAP::ValueArg<int> matchArg("", "match", "Which match to use if there is more than one for the pattern or symbol, starting at 1 (required to patch)", false, 0, "int", cmd);
+        TCLAP::ValueArg<std::string> offsetArg("", "offset", "Offset from pattern or symbol to patch, decimal or 0x hex (default 0)", false, "0", "int", cmd);
 
         // Actions
         TCLAP::ValueArg<int> readArg("", "read", "Read and display a number of bytes at offset", false, -1, "int", cmd);
@@ -161,7 +168,8 @@ options parseArgs(int argc, char* args[])
         if (undoArg.isSet()) {
             require(!opts.undo.empty(), "Undo needs a file");
             for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
-                &pidArg, &cmdlineArg, &statusNameArg, &mapArg, &showMapsArg, &sectionArg, &addressArg, &patternArg,
+                &pidArg, &cmdlineArg, &statusNameArg, &mapArg, &showMapsArg, &showSectionsArg, &showSymbolsArg,
+                &sectionArg, &addressArg, &patternArg, &symbolArg,
                 &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &applyArg, &noUndoArg
             }) {
                 require(!arg->isSet(), std::format("Undo can't be used with {}", arg->getName()));
@@ -183,7 +191,8 @@ options parseArgs(int argc, char* args[])
             require(!opts.apply.empty(), "Apply needs a file");
             require(processArgs <= 1, "Only one of PID, status, or cmdline can be specified");
             for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
-                &showMapsArg, &sectionArg, &addressArg, &patternArg, &matchArg, &offsetArg, &readArg, &expectArg, &patchArg
+                &showMapsArg, &showSectionsArg, &showSymbolsArg, &sectionArg, &addressArg, &patternArg, &symbolArg,
+                &matchArg, &offsetArg, &readArg, &expectArg, &patchArg
             }) {
                 require(!arg->isSet(), std::format("Apply can't be used with {}", arg->getName()));
             }
@@ -195,10 +204,19 @@ options parseArgs(int argc, char* args[])
         require(processArgs == 1, "Only one of PID, status, or cmdline can be specified");
 
         opts.showMaps = string::toLower(showMapsArg.getValue());
+        opts.showSections = showSectionsArg.getValue();
+        opts.showSymbols = string::toLower(showSymbolsArg.getValue());
+        require(!showSymbolsArg.isSet() || !opts.showSymbols.empty(), "Show symbols needs some text to search for");
+
+        const int locations = patternArg.isSet() + addressArg.isSet() + symbolArg.isSet();
+        const int lists = showMapsArg.isSet() + showSectionsArg.isSet() + showSymbolsArg.isSet();
+        require(lists <= 1, "Only one list can be shown");
+        require(lists == 0 || locations == 0, "Lists can't be combined with a location");
 
         // Locate and Action opts
         opts.section = string::toLower(sectionArg.getValue());
         opts.pattern = string::trim(patternArg.getValue());
+        opts.symbol = symbolArg.getValue();
         opts.match = matchArg.getValue();
         opts.expect = expectArg.getValue();
         opts.patch = patchArg.getValue();
@@ -220,16 +238,18 @@ options parseArgs(int argc, char* args[])
         }
 
         require(!readArg.isSet() || opts.read > 0, "Read must be at least 1 byte");
-        require(!patternArg.isSet() || !addressArg.isSet(), "Pattern and address cannot both be used");
+        require(locations <= 1, "Only one of pattern, symbol and address can be used");
+        require(!symbolArg.isSet() || !opts.symbol.empty(), "Symbol can't be empty");
+        require(!symbolArg.isSet() || !sectionArg.isSet(), "Section can't be used with symbol");
         require(!readArg.isSet() || !patchArg.isSet(), "Read and patch cannot both be used");
-        require(patternArg.isSet() || addressArg.isSet() || (!readArg.isSet() && !patchArg.isSet()), "Read and patch need a pattern or address");
+        require(locations == 1 || (!readArg.isSet() && !patchArg.isSet()), "Read and patch need a pattern, symbol or address");
         require(!patternArg.isSet() || !opts.section.empty(), "Section must be specified when using pattern");
         require(!patternArg.isSet() || hex::isValid(opts.pattern), "Pattern must be a valid hex string (wildcards allowed)");
         require(!opts.pattern.starts_with('?'), "Pattern can't start with a wildcard");
         require(!patchArg.isSet() || hex::isValid(opts.patch, true), "Patch must be a valid hex string");
         require(!expectArg.isSet() || hex::isValid(opts.expect), "Expect must be a valid hex string (wildcards allowed)");
         require(!expectArg.isSet() || patchArg.isSet(), "Expect can only be used with patch");
-        require(!matchArg.isSet() || (patternArg.isSet() && opts.match >= 1), "Match must be at least 1, and needs a pattern");
+        require(!matchArg.isSet() || ((patternArg.isSet() || symbolArg.isSet()) && opts.match >= 1), "Match must be at least 1, and needs a pattern or symbol");
 
         // Some options require verbose to make any sense
         if (opts.interactive || opts.dryRun || opts.read >= 0 || opts.patch.empty()) {
@@ -436,33 +456,62 @@ void showMaps(const options& opts, pid_t pid, json::Object& result)
     result.add("maps", maps);
 }
 
-/** Find the map and section to work in. Sets isElf if patching it is experimental. */
-Region findSection(const options& opts, pid_t pid, const std::string& processName, bool& isElf)
+struct Target {
+    pid_t pid;
+    std::string statusName;
+    /** Used to find the map, if the names the process has don't match */
+    std::string processName;
+};
+
+proc::Map findMap(const options& opts, const Target& target)
 {
     proc::Map map = opts.map.empty()
-        ? proc::findMainMap(pid, processName)
-        : proc::findMap(pid, opts.map);
+        ? proc::findMainMap(target.pid, target.processName)
+        : proc::findMap(target.pid, opts.map);
 
     if (!map.isValid()) throw CliError(ExitCode::NotFound, "Failed to find map");
+    return map;
+}
 
+pe::PeMap openPe(proc::Map& map)
+{
+    pe::PeMap peMap(map);
+    if (!peMap.isValid()) throw CliError(ExitCode::NotFound, "Failed to read PE headers");
+    return peMap;
+}
+
+elf::ElfMap openElf(proc::Map& map)
+{
+    if (!elf::isValidElf(map)) throw CliError(ExitCode::NotFound, std::format("{} is not an ELF file", map.name));
+    elf::ElfMap elfMap(map);
+    if (elfMap.segments().empty()) throw CliError(ExitCode::NotFound, "Failed to read ELF headers (only 64-bit is supported)");
+    return elfMap;
+}
+
+elf::ElfFile openElfFile(const elf::ElfMap& map)
+{
+    try {
+        return elf::ElfFile(map);
+    } catch (const std::runtime_error& e) {
+        throw CliError(ExitCode::NotFound, std::format("{}. Sections and symbols are not available, only --section loaded", e.what()));
+    }
+}
+
+/** Find the section to work in. Sets isElf if patching it is experimental. */
+Region findSection(const options& opts, const Target& target, bool& isElf)
+{
+    proc::Map map = findMap(opts, target);
     Region section;
 
     if ((opts.section == "map" || opts.section == "header") && opts.address >= 0 && opts.read >= 0) {
         // Allow reading the process map directly (useful for checking headers)
         section = map;
-
     } else if (pe::isValidPE(map)) {
-        pe::PeMap peMap(map);
-        if (!peMap.isValid()) throw CliError(ExitCode::NotFound, "Failed to read PE headers");
-        section = peMap.getSection(opts.section);
-
+        section = openPe(map).getSection(opts.section);
     } else if (elf::isValidElf(map)) {
-        // Section is ignored
-        elf::ElfMap elfMap(map);
-        if (!elfMap.isValid()) throw CliError(ExitCode::NotFound, "Failed to read ELF headers");
-        section = elfMap.getLoadedRegion();
         isElf = true;
-
+        elf::ElfMap elfMap = openElf(map);
+        section = opts.section == "loaded" ? elfMap.getLoadedRegion() : openElfFile(elfMap).getSection(opts.section);
     } else {
         throw CliError(ExitCode::NotFound, "Failed to read PE or ELF headers");
     }
@@ -471,14 +520,120 @@ Region findSection(const options& opts, pid_t pid, const std::string& processNam
     return section;
 }
 
+void showSections(const options& opts, const Target& target, json::Object& result)
+{
+    result.add("action", "show-sections");
+    proc::Map map = findMap(opts, target);
+
+    std::vector<Region> regions;
+    if (pe::isValidPE(map)) {
+        regions = openPe(map).getSections();
+    } else {
+        const elf::ElfFile file = openElfFile(openElf(map));
+        for (auto& section : file.sections()) regions.push_back(section.region);
+    }
+
+    json::Array sections;
+    for (auto& region : regions) {
+        sections.add(json::Object()
+            .add("name", region.name)
+            .add("start", toHexAddress(region.start))
+            .add("end", toHexAddress(region.end)));
+        if (!opts.json) std::cout << std::format("{:#x}-{:#x} {}", region.start, region.end, region.name) << std::endl;
+    }
+    result.add("map", map.name).add("sections", sections);
+}
+
+json::Object describeSymbol(const elf::Symbol& symbol, const Region& section)
+{
+    json::Object out;
+    out.add("name", symbol.name);
+    if (symbol.demangled != symbol.name) out.add("demangled", symbol.demangled);
+    return out
+        .add("type", symbol.isFunction ? "function" : "variable")
+        .add("address", toHexAddress(symbol.address))
+        .add("size", int64_t(symbol.size))
+        .add("section", section.name);
+}
+
+const size_t MAX_SHOWN = 100;
+
+void showSymbols(const options& opts, const Target& target, json::Object& result)
+{
+    result.add("action", "show-symbols");
+    proc::Map map = findMap(opts, target);
+    const elf::ElfFile file = openElfFile(openElf(map));
+
+    json::Array symbols;
+    size_t count = 0;
+    for (auto& symbol : file.symbols()) {
+        if (!string::toLower(symbol.name).contains(opts.showSymbols) && !string::toLower(symbol.demangled).contains(opts.showSymbols)) continue;
+        if (++count > MAX_SHOWN) continue;
+        const Region section = file.getSectionAt(symbol.address);
+        symbols.add(describeSymbol(symbol, section));
+        if (!opts.json) std::cout << std::format("{:#x} {:6} {:12} {}", symbol.address, symbol.size, section.name, symbol.demangled) << std::endl;
+    }
+    if (count > MAX_SHOWN) logInfo(std::format("... {} more, use a longer name", count - MAX_SHOWN));
+    result.add("map", map.name).add("symbolCount", int64_t(count)).add("symbols", symbols);
+    if (count == 0) throw CliError(ExitCode::NotFound, std::format("No symbols found that contain '{}'", opts.showSymbols));
+}
+
+/** Find a symbol, with an optional offset like name+0x10 */
+Patch locateSymbol(const options& opts, const Target& target, bool& isElf, json::Object& result)
+{
+    proc::Map map = findMap(opts, target);
+    const elf::ElfFile file = openElfFile(openElf(map));
+    isElf = true;
+
+    // Names can contain a + themselves, e.g. operator+
+    std::string name = opts.symbol;
+    long long offset = opts.offset;
+    const size_t plus = name.rfind('+');
+    if (plus != std::string::npos && plus > 0 && plus + 1 < name.size() && isdigit(static_cast<unsigned char>(name[plus + 1]))) {
+        try {
+            const long long extra = parseNumber(name.substr(plus + 1));
+            if (extra > INT32_MAX) throw std::out_of_range("too large");
+            offset += extra;
+            name.resize(plus);
+        } catch (const std::logic_error&) {
+            throw CliError(ExitCode::Usage, std::format("Invalid offset in symbol '{}'", opts.symbol));
+        }
+    }
+
+    // Different names for the same address are the same match
+    std::vector<elf::Symbol> found;
+    for (auto& symbol : file.symbols()) {
+        if (symbol.name != name && symbol.demangled != name) continue;
+        if (found.empty() || found.back().address != symbol.address) found.push_back(symbol);
+    }
+
+    json::Array symbols;
+    for (size_t i = 0; i < found.size() && i < MAX_SHOWN; i++) symbols.add(describeSymbol(found[i], file.getSectionAt(found[i].address)));
+    result.add("matchCount", int64_t(found.size())).add("symbols", symbols);
+
+    if (found.empty()) throw CliError(ExitCode::NotFound, std::format("Symbol '{}' not found, it may have been stripped (see --show-symbols)", name));
+    if (opts.match > 0 && static_cast<size_t>(opts.match) > found.size())
+        throw CliError(ExitCode::NotFound, std::format("There is no match {}, the symbol was found {} time(s)", opts.match, found.size()));
+    if (opts.match == 0 && found.size() > 1 && !opts.patch.empty())
+        throw CliError(ExitCode::Ambiguous, std::format("There are {} symbols named '{}', not patching. Use --match to choose one", found.size(), name));
+
+    const elf::Symbol& symbol = found[opts.match > 0 ? opts.match - 1 : 0];
+    const Region section = file.getSectionAt(symbol.address);
+    const long long address = static_cast<long long>(symbol.address - section.start) + offset;
+    if (address < 0 || static_cast<size_t>(address) >= section.size())
+        throw CliError(ExitCode::Memory, std::format("'{}' is outside of section {}", opts.symbol, section.name));
+
+    logInfo(std::format("Symbol {} at {:#x} in {}", symbol.demangled, symbol.address, section.name));
+    return Patch(section, static_cast<uintptr_t>(address), opts.patch);
+}
+
 /** Report where the pattern was found, and choose which match to use */
 void selectMatch(const options& opts, Patch& patch, json::Object& result)
 {
-    const size_t maxShown = 100;
     const std::vector<uintptr_t> matches = patch.matches();
 
     json::Array shown;
-    for (size_t i = 0; i < matches.size() && i < maxShown; i++) shown.add(toHexAddress(matches[i]));
+    for (size_t i = 0; i < matches.size() && i < MAX_SHOWN; i++) shown.add(toHexAddress(matches[i]));
     result.add("matchCount", int64_t(matches.size())).add("matches", shown);
 
     if (matches.empty()) throw CliError(ExitCode::NotFound, "Pattern not found");
@@ -578,13 +733,6 @@ void applyPatches(const options& opts, std::vector<Patch>& patches, bool isElf, 
     }
 }
 
-struct Target {
-    pid_t pid;
-    std::string statusName;
-    /** Used to find the map, if the names the process has don't match */
-    std::string processName;
-};
-
 Target findProcess(const options& opts, json::Object& result)
 {
     const pid_t pid = proc::waitForProcess([&opts]() {
@@ -619,22 +767,27 @@ void attachToTarget(const options& opts, const Target& target)
 /** Find the section and location that the options describe */
 Patch locate(const options& opts, const Target& target, bool& isElf, json::Object& result)
 {
-    const Region section = findSection(opts, target.pid, target.processName, isElf);
+    Patch patch;
+    if (!opts.symbol.empty()) {
+        patch = locateSymbol(opts, target, isElf, result);
+    } else {
+        const Region section = findSection(opts, target, isElf);
+        if (opts.address >= 0) {
+            // Don't create the patch if the address is wrong, it would be reported as a failed read
+            if (static_cast<size_t>(opts.address) >= section.size())
+                throw CliError(ExitCode::Memory, std::format("Address {:#x} is past the end of region {}", opts.address, section.toString()));
+            patch = Patch(section, opts.address, opts.patch);
+        } else {
+            patch = Patch(section, opts.pattern, opts.offset, opts.patch);
+            selectMatch(opts, patch, result);
+        }
+    }
+
+    const Region section = patch.region();
     result.add("region", json::Object()
         .add("name", section.name)
         .add("start", toHexAddress(section.start))
         .add("end", toHexAddress(section.end)));
-
-    Patch patch;
-    if (opts.address >= 0) {
-        // Don't create the patch if the address is wrong, it would be reported as a failed read
-        if (static_cast<size_t>(opts.address) >= section.size())
-            throw CliError(ExitCode::Memory, std::format("Address {:#x} is past the end of region {}", opts.address, section.toString()));
-        patch = Patch(section, opts.address, opts.patch);
-    } else {
-        patch = Patch(section, opts.pattern, opts.offset, opts.patch);
-        selectMatch(opts, patch, result);
-    }
 
     // Offset is relative to the region, address is absolute
     result
@@ -680,6 +833,7 @@ void runApply(options opts, json::Object& result)
         options entryOpts = opts;
         if (!entry.section.empty()) entryOpts.section = string::toLower(entry.section);
         entryOpts.pattern = entry.pattern;
+        entryOpts.symbol = entry.symbol;
         entryOpts.address = entry.address ? static_cast<long long>(*entry.address) : -1;
         entryOpts.offset = entry.offset.value_or(0);
         entryOpts.match = entry.match.value_or(0);
@@ -729,11 +883,15 @@ void run(const options& opts, json::Object& result)
     const Target target = findProcess(opts, result);
 
     if (!opts.showMaps.empty()) return showMaps(opts, target.pid, result);
+    if (opts.showSections || !opts.showSymbols.empty()) {
+        attachToTarget(opts, target);
+        return opts.showSections ? showSections(opts, target, result) : showSymbols(opts, target, result);
+    }
 
-    // If no address or pattern, then we're done
-    if (opts.address < 0 && opts.pattern.empty()) {
+    // If no location, then we're done
+    if (opts.address < 0 && opts.pattern.empty() && opts.symbol.empty()) {
         result.add("action", "find-process");
-        logInfo("No pattern specified, exiting");
+        logInfo("No location specified, exiting");
         return;
     }
 
@@ -752,8 +910,8 @@ void run(const options& opts, json::Object& result)
         checkPatch(opts, patch, result);
         std::vector<Patch> patches{patch};
         applyPatches(opts, patches, isElf, target.statusName, result);
-    } else if (opts.address >= 0) {
-        logInfo(std::format("Address {:#x} in region {}", opts.address, patch.region().toString()));
+    } else if (opts.pattern.empty()) {
+        logInfo(std::format("Address {:#x} in region {}", patch.patchAddress(), patch.region().toString()));
     } else {
         logInfo(std::format("Pattern search in region {}\n{}", patch.region().toString(), patch.dumpPattern()));
     }

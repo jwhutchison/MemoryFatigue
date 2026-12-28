@@ -10,7 +10,7 @@ find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
     # Not sanitized, and with fixed PIE settings, because these are what gets inspected
     foreach(name target target_nopie)
-        add_executable(${name} target.cpp)
+        add_executable(${name} target.cpp target_extra.cpp)
         target_compile_options(${name} PRIVATE -O0 -fno-sanitize=all)
         target_link_options(${name} PRIVATE -fno-sanitize=all)
     endforeach()
@@ -20,7 +20,7 @@ if(Python3_FOUND)
     target_link_options(target_nopie PRIVATE -no-pie)
 
     # One test per class, so that ctest can run them in parallel
-    foreach(name Reading Patching Patterns Finding Selecting Json Undo Apply Elf Errors)
+    foreach(name Reading Patching Patterns Finding Selecting Json Undo Apply Sections Elf Errors)
         add_test(
             NAME cli_${name}
             COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_cli.py ${name}
