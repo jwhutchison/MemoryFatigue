@@ -1,11 +1,12 @@
+#include <limits>
 #include "elf.hpp"
 
 using namespace fatigue::mem::sys;
 
 namespace fatigue::elf {
     bool isValidElf(pid_t pid, uintptr_t address) {
-        std::byte header[4];
-        sys::read(pid, address, &header, sizeof(header));
+        std::byte header[4]{};
+        if (sys::read(pid, address, &header, sizeof(header)) != sizeof(header)) return false;
 
         std::string magic = std::string((char*)&header[0], 4);
         return magic == ELFMAG;
@@ -32,16 +33,27 @@ namespace fatigue::elf {
         }
 
         // Get program headers in a single read
+        // The header belongs to the process, so don't trust its entry size: it must match the struct we read into
         m_segments.resize(m_header.e_phnum);
-        read(
-            m_header.e_phoff,
-            m_segments.data(),
-            m_header.e_phentsize * m_header.e_phnum
-        );
-        if (m_segments.empty() || m_segments.size() != m_header.e_phnum) {
+        const std::size_t segmentsSize = sizeof(ElfSegmentHeader) * m_segments.size();
+        if (
+            m_segments.empty() || m_header.e_phentsize != sizeof(ElfSegmentHeader)
+            || read(m_header.e_phoff, m_segments.data(), segmentsSize) != static_cast<ssize_t>(segmentsSize)
+        ) {
             logError(std::format("Invalid segment headers for {} {}", pid, name));
+            m_segments.clear();
             return;
         }
+
+        // This map starts at the ELF header (file offset 0), so the segment that loads offset 0 tells us
+        // where the addresses in the headers ended up
+        for (auto &it : m_segments) {
+            if (it.p_type == PT_LOAD && it.p_offset == 0) {
+                m_bias = start - it.p_vaddr;
+                return;
+            }
+        }
+        m_bias = m_header.e_type == ET_EXEC ? 0 : start;
     }
 
     std::vector<Region> ElfMap::getLoaded()
@@ -49,7 +61,7 @@ namespace fatigue::elf {
         std::vector<Region> regions;
         for (auto &it : m_segments) {
             if (it.p_type == PT_LOAD) {
-                regions.push_back(Region(pid, start + it.p_vaddr, start + it.p_vaddr + it.p_memsz));
+                regions.push_back(Region(pid, m_bias + it.p_vaddr, m_bias + it.p_vaddr + it.p_memsz));
             }
         }
         return regions;
@@ -63,11 +75,11 @@ namespace fatigue::elf {
         uintptr_t max = 0;
         for (auto &it : m_segments) {
             if (it.p_type == PT_LOAD) {
-                min = std::min(min, it.p_vaddr);
-                max = std::max(max, it.p_vaddr + it.p_memsz);
+                min = std::min<uintptr_t>(min, it.p_vaddr);
+                max = std::max<uintptr_t>(max, it.p_vaddr + it.p_memsz);
             }
         }
-        return min < max ? Region(pid, start + min, start + max, "Loaded Regions") : Region();
+        return min < max ? Region(pid, m_bias + min, m_bias + max, "Loaded Regions") : Region();
     }
 
     std::vector<Region> ElfMap::getDynamic()
@@ -75,11 +87,11 @@ namespace fatigue::elf {
         std::vector<Region> regions;
         for (auto &it : m_segments) {
             if (it.p_type == PT_DYNAMIC) {
-                regions.push_back(Region(pid, start + it.p_vaddr, start + it.p_vaddr + it.p_memsz));
+                regions.push_back(Region(pid, m_bias + it.p_vaddr, m_bias + it.p_vaddr + it.p_memsz));
             }
         }
         return regions;
     }
 
 
-} // namespace fatigue::pe
+} // namespace fatigue::elf

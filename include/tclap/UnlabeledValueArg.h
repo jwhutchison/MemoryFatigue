@@ -130,7 +130,7 @@ public:
      * you have a very good reason.
      */
     UnlabeledValueArg(const std::string &name, const std::string &desc,
-                      bool req, T value, Constraint<T> *constraint,
+                      bool req, T value, const Constraint<T> *constraint,
                       bool ignoreable = false, Visitor *v = NULL);
 
     /**
@@ -155,7 +155,7 @@ public:
      * you have a very good reason.
      */
     UnlabeledValueArg(const std::string &name, const std::string &desc,
-                      bool req, T value, Constraint<T> *constraint,
+                      bool req, T value, const Constraint<T> *constraint,
                       CmdLineInterface &parser, bool ignoreable = false,
                       Visitor *v = NULL);
 
@@ -208,7 +208,6 @@ UnlabeledValueArg<T>::UnlabeledValueArg(const std::string &name,
     : ValueArg<T>("", name, desc, req, val, typeDesc, v) {
     _ignoreable = ignoreable;
 
-    OptionalUnlabeledTracker::check(req, toString());
 }
 
 template <class T>
@@ -219,7 +218,6 @@ UnlabeledValueArg<T>::UnlabeledValueArg(const std::string &name,
                                         bool ignoreable, Visitor *v)
     : ValueArg<T>("", name, desc, req, val, typeDesc, v) {
     _ignoreable = ignoreable;
-    OptionalUnlabeledTracker::check(req, toString());
     parser.add(this);
 }
 
@@ -229,22 +227,20 @@ UnlabeledValueArg<T>::UnlabeledValueArg(const std::string &name,
 template <class T>
 UnlabeledValueArg<T>::UnlabeledValueArg(const std::string &name,
                                         const std::string &desc, bool req,
-                                        T val, Constraint<T> *constraint,
+                                        T val, const Constraint<T> *constraint,
                                         bool ignoreable, Visitor *v)
     : ValueArg<T>("", name, desc, req, val, constraint, v) {
     _ignoreable = ignoreable;
-    OptionalUnlabeledTracker::check(req, toString());
 }
 
 template <class T>
 UnlabeledValueArg<T>::UnlabeledValueArg(const std::string &name,
                                         const std::string &desc, bool req,
-                                        T val, Constraint<T> *constraint,
+                                        T val, const Constraint<T> *constraint,
                                         CmdLineInterface &parser,
                                         bool ignoreable, Visitor *v)
     : ValueArg<T>("", name, desc, req, val, constraint, v) {
     _ignoreable = ignoreable;
-    OptionalUnlabeledTracker::check(req, toString());
     parser.add(this);
 }
 
@@ -257,11 +253,10 @@ bool UnlabeledValueArg<T>::processArg(int *i, std::vector<std::string> &args) {
 
     if (_hasBlanks(args[*i])) return false;
 
-    // never ignore an unlabeled arg
-
     _extractValue(args[*i]);
     _alreadySet = true;
     _setBy = args[*i];
+    this->_checkWithVisitor();
     return true;
 }
 
@@ -270,10 +265,8 @@ bool UnlabeledValueArg<T>::processArg(int *i, std::vector<std::string> &args) {
  */
 template <class T>
 bool UnlabeledValueArg<T>::operator==(const Arg &a) const {
-    if (_name == a.getName() || _description == a.getDescription())
-        return true;
-    else
-        return false;
+    return _name == a.getName() ||
+           this->getDescription() == a.getDescription();
 }
 
 template <class T>

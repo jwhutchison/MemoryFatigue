@@ -3,10 +3,14 @@
 using namespace fatigue::mem::sys;
 
 namespace fatigue::pe {
+    /** Section names are padded with nulls, but an 8 character name has no terminator */
+    static std::string sectionName(const SectionHeader& section) {
+        return string::trim(std::string_view(section.name, strnlen(section.name, sizeof(section.name))));
+    }
+
     bool isValidPE(pid_t pid, uintptr_t address) {
-        DosHeader dos;
-        sys::read(pid, address, &dos, sizeof(dos));
-        return dos.magic == DOS_MAGIC;
+        DosHeader dos{};
+        return sys::read(pid, address, &dos, sizeof(dos)) == sizeof(dos) && dos.magic == DOS_MAGIC;
     }
 
     bool isValidPE(proc::Map& map) {
@@ -37,7 +41,7 @@ namespace fatigue::pe {
             static_cast<std::size_t>(m_coff.optionalHeaderSize),
             sizeof(m_optional)
         );
-        read(m_dos.coffHeaderOffset + sizeof(m_coff), &m_optional, sizeof(m_optional));
+        read(m_dos.coffHeaderOffset + sizeof(m_coff), &m_optional, optionalSize);
         if (m_optional.magic != PE32_MAGIC && m_optional.magic != PE32PLUS_MAGIC) {
             logError(std::format("Invalid COFF optional header for {} {}", pid, name));
             return;
@@ -45,12 +49,13 @@ namespace fatigue::pe {
 
         // Get section headers in a single read
         m_sections.resize(m_coff.sectionCount);
-        read(
+        const std::size_t sectionsSize = sizeof(SectionHeader) * m_coff.sectionCount;
+        if (m_sections.empty() || read(
             m_dos.coffHeaderOffset + sizeof(m_coff) + m_coff.optionalHeaderSize,
             m_sections.data(),
-            sizeof(SectionHeader) * m_coff.sectionCount
-        );
-        if (m_sections.empty() || m_sections.size() != m_coff.sectionCount) {
+            sectionsSize
+        ) != static_cast<ssize_t>(sectionsSize)) {
+            m_sections.clear();
             logError(std::format("Invalid section headers for {} {}", pid, name));
             return;
         }
@@ -60,8 +65,7 @@ namespace fatigue::pe {
     {
         std::vector<Region> sections;
         for (auto &it : m_sections) {
-            std::string name(it.name, sizeof(it.name));
-            name = string::trim(name);
+            std::string name = sectionName(it);
             sections.push_back(Region(pid, start + it.virtualAddress, start + it.virtualAddress + it.virtualSize, name));
         }
         return sections;
@@ -69,10 +73,12 @@ namespace fatigue::pe {
 
     Region PeMap::getSection(const std::string_view &name)
     {
+        const std::string wanted = string::toLower(name);
         for (auto &it : m_sections) {
-            std::string secName = string::trim(it.name);
-            // if secion name starts with a ., match with or without the dot
-            if (name == secName || (secName.starts_with(".") && name == secName.substr(1)))
+            std::string secName = sectionName(it);
+            std::string lower = string::toLower(secName);
+            // Match any case; if section name starts with a ., match with or without the dot
+            if (wanted == lower || (lower.starts_with(".") && wanted == lower.substr(1)))
                 return Region(pid, start + it.virtualAddress, start + it.virtualAddress + it.virtualSize, secName);
         }
         // Return an invalid region if not found

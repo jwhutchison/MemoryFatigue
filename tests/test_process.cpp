@@ -1,0 +1,350 @@
+#include <atomic>
+#include <csignal>
+#include <elf.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include "fatigue.hpp"
+#include "test.hpp"
+
+using namespace fatigue;
+using mem::AccessMethod;
+
+static const size_t PAGE = 4096;
+
+/** Shared layout: page 0 is data (rw), page 1 is code (r-x), page 2 is unmapped, page 3 is data */
+class Child {
+public:
+    uint8_t* memory;
+    pid_t pid;
+
+    Child(std::function<void(uint8_t*)> fill = nullptr)
+    {
+        memory = static_cast<uint8_t*>(mmap(nullptr, PAGE * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        for (size_t i = 0; i < PAGE * 4; i++) memory[i] = 0x11;
+        if (fill) fill(memory);
+
+        int ready[2];
+        if (pipe(ready) != 0) throw std::runtime_error("pipe");
+        pid = fork();
+        if (pid == 0) {
+            alarm(60); // never outlive a crashed test
+            mprotect(memory + PAGE, PAGE, PROT_READ | PROT_EXEC);
+            munmap(memory + PAGE * 2, PAGE);
+            if (write(ready[1], "x", 1) != 1) _exit(1);
+            for (;;) pause();
+        }
+        char byte;
+        if (::read(ready[0], &byte, 1) != 1) throw std::runtime_error("child failed");
+        close(ready[0]);
+        close(ready[1]);
+        CHECK(proc::attach(pid));
+    }
+
+    ~Child()
+    {
+        kill(pid, SIGKILL);
+        waitpid(pid, nullptr, 0);
+        munmap(memory, PAGE * 4);
+    }
+
+    Region region(size_t start, size_t size, AccessMethod method = AccessMethod::IO) const
+    {
+        Region region(pid, reinterpret_cast<uintptr_t>(memory) + start, reinterpret_cast<uintptr_t>(memory) + start + size, "test");
+        region.method = method;
+        return region;
+    }
+
+    proc::Map map() const
+    {
+        uintptr_t start = reinterpret_cast<uintptr_t>(memory);
+        return proc::Map(pid, start, start + PAGE, "rw-p", 0, "", 0, "test");
+    }
+};
+
+static const AccessMethod METHODS[] = {AccessMethod::SYS, AccessMethod::IO, AccessMethod::PTRACE};
+
+TEST(every_method_writes_only_the_requested_bytes)
+{
+    for (auto method : METHODS) {
+        for (size_t page : {0, 1}) { // data, code
+            Child child;
+            Region region = child.region(PAGE * page, PAGE, method);
+            // All alignments and sizes around a word, at both ends and in the middle of the page
+            for (size_t size = 1; size <= 17; size++) {
+                for (size_t offset : {size_t(0), size_t(101), size_t(104), PAGE - size}) {
+                    std::vector<uint8_t> before(PAGE), after(PAGE), patch(size, 0xE0 + size);
+                    CHECK(region.read(0, before.data(), PAGE) == ssize_t(PAGE));
+                    CHECK(region.write(offset, patch.data(), size) == ssize_t(size));
+                    CHECK(region.read(0, after.data(), PAGE) == ssize_t(PAGE));
+                    std::copy(patch.begin(), patch.end(), before.begin() + offset);
+                    CHECK(before == after);
+                }
+            }
+        }
+    }
+}
+
+TEST(every_method_reads_only_the_requested_bytes)
+{
+    Child child([](uint8_t* memory) { for (int i = 0; i < 64; i++) memory[i] = i; });
+    for (auto method : METHODS) {
+        for (size_t size = 1; size <= 17; size++) {
+            std::vector<uint8_t> buffer(size + 8, 0xFF);
+            CHECK(child.region(0, PAGE, method).read(3, buffer.data(), size) == ssize_t(size));
+            for (size_t i = 0; i < buffer.size(); i++) CHECK(buffer[i] == (i < size ? i + 3 : 0xFF));
+        }
+    }
+}
+
+TEST(partial_reads_are_reported)
+{
+    Child child;
+    std::vector<uint8_t> buffer(64);
+    for (auto method : METHODS) {
+        CHECK(child.region(PAGE, PAGE * 3, method).read(PAGE - 16, buffer.data(), 64) == 16);
+        CHECK_THROWS(std::runtime_error, child.region(PAGE * 2, PAGE, method).read(0, buffer.data(), 64));
+    }
+}
+
+TEST(bounds_are_enforced)
+{
+    Child child;
+    Region region = child.region(0, PAGE);
+    uint8_t byte = 0;
+    CHECK_THROWS(std::out_of_range, region.read(-1, &byte, 1));
+    CHECK_THROWS(std::out_of_range, region.read(PAGE, &byte, 1));
+    CHECK_THROWS(std::out_of_range, region.write(PAGE, &byte, 1));
+    CHECK_THROWS(std::out_of_range, region.read(1, &byte, SIZE_MAX));
+    CHECK(region.read(PAGE - 1, &byte, 1) == 1);
+}
+
+TEST(find_skips_unreadable_pages)
+{
+    Child child([](uint8_t* memory) { memory[10] = 0xAA; memory[PAGE * 3 + 20] = 0xAA; });
+    for (auto method : METHODS) {
+        CHECK(child.region(0, PAGE * 4, method).find("AA 11") == std::vector<uintptr_t>{10, PAGE * 3 + 20});
+    }
+    CHECK_THROWS(std::runtime_error, child.region(PAGE * 2, PAGE).find("AA"));
+}
+
+TEST(find_across_chunks)
+{
+    // Regions are searched 16 MiB at a time
+    const size_t chunk = 16 * 1024 * 1024;
+    std::vector<uint8_t> big(chunk * 2 + 100, 0);
+    std::vector<uintptr_t> expected{5, chunk - 2, chunk * 2 - 3, big.size() - 4};
+    for (auto at : expected) { big[at] = 0xAA; big[at + 1] = 0xBB; big[at + 2] = 0xCC; big[at + 3] = 0xDD; }
+    uintptr_t start = reinterpret_cast<uintptr_t>(big.data());
+    CHECK(Region(getpid(), start, start + big.size()).find("AA BB CC DD") == expected);
+}
+
+TEST(patch_apply_and_restore)
+{
+    Child child([](uint8_t* memory) { memory[PAGE + 50] = 0xAA; memory[PAGE + 51] = 0xBB; });
+    Region code = child.region(PAGE, PAGE);
+    Patch patch(code, "AA BB", 1, "90");
+    uint8_t byte = 0;
+    CHECK(patch.isValid());
+    CHECK(patch.apply() && code.read(51, &byte) == 1 && byte == 0x90);
+    CHECK(patch.restore() && code.read(51, &byte) == 1 && byte == 0xBB);
+}
+
+TEST(patch_can_be_displayed_at_the_edges)
+{
+    Child child;
+    Region code = child.region(PAGE, PAGE);
+    for (uintptr_t address : {uintptr_t(0), uintptr_t(PAGE - 1)}) {
+        Patch patch(code, address, "90");
+        CHECK(patch.dump().contains("--"));
+        CHECK(patch.apply());
+    }
+}
+
+TEST(patch_offset_function_sees_the_found_address)
+{
+    Child child([](uint8_t* memory) { memory[100] = 0xAA; });
+    std::vector<uintptr_t> seen;
+    Patch patch(child.region(0, PAGE), "AA", [&](Patch const& p) { seen.push_back(p.address()); return 1; }, "90");
+    CHECK(patch.patchAddress() == 101);
+    for (auto address : seen) CHECK(address == 100);
+}
+
+TEST(attach_rejects_invalid_pids)
+{
+    CHECK(!proc::attach(0));
+    CHECK(!proc::attach(-1));
+    CHECK(!proc::detach(0));
+}
+
+/** A process with several threads that all keep counting */
+class Counter {
+public:
+    static const int THREADS = 8;
+    struct Shared { std::atomic<long> loops, signals; };
+    Shared* shared;
+    pid_t pid;
+
+    Counter(bool spawning = false)
+    {
+        shared = static_cast<Shared*>(mmap(nullptr, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+        s_shared = shared;
+        pid = fork();
+        if (pid == 0) {
+            alarm(60);
+            prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY);
+            signal(SIGUSR1, [](int) { s_shared->signals++; });
+            auto loop = [this] { while (true) { shared->loops++; usleep(50); } };
+            for (int i = 0; i < THREADS; i++) std::thread(loop).detach();
+            // Threads that come and go while we are attaching
+            if (spawning) while (true) std::thread([this] { shared->loops++; usleep(200); }).detach();
+            loop();
+        }
+        while (shared->loops < 100) usleep(100);
+    }
+
+    ~Counter()
+    {
+        kill(pid, SIGKILL);
+        waitpid(pid, nullptr, 0);
+        munmap(shared, PAGE);
+    }
+
+    bool isRunning() const
+    {
+        long before = shared->loops;
+        usleep(20000);
+        return shared->loops != before;
+    }
+
+private:
+    inline static Shared* s_shared = nullptr;
+};
+
+TEST(attach_stops_every_thread)
+{
+    for (bool spawning : {false, true}) {
+        for (int i = 0; i < 5; i++) {
+            Counter counter(spawning);
+            CHECK(counter.isRunning());
+            CHECK(proc::attach(counter.pid));
+            CHECK(!counter.isRunning());
+            CHECK(proc::detach(counter.pid));
+            CHECK(counter.isRunning());
+            CHECK(!proc::detach(counter.pid));
+        }
+    }
+}
+
+TEST(attach_explains_that_something_else_is_attached)
+{
+    Counter counter;
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    pid_t other = fork();
+    if (other == 0) {
+        const char ok = proc::attach(counter.pid) ? 'y' : 'n';
+        if (write(ready[1], &ok, 1) != 1) _exit(1);
+        for (;;) pause();
+    }
+    char ok = 'n';
+    CHECK(read(ready[0], &ok, 1) == 1 && ok == 'y');
+    std::string error;
+    CHECK(!proc::attach(counter.pid, &error));
+    CHECK(error.contains(std::format("process {} ", other)));
+    kill(other, SIGKILL);
+    waitpid(other, nullptr, 0);
+    close(ready[0]);
+    close(ready[1]);
+}
+
+TEST(process_resumes_if_we_exit_without_detaching)
+{
+    Counter counter;
+    pid_t tracer = fork();
+    if (tracer == 0) _exit(proc::attach(counter.pid) && !counter.isRunning() ? 0 : 1);
+    int status = -1;
+    waitpid(tracer, &status, 0);
+    CHECK(status == 0);
+    CHECK(counter.isRunning());
+}
+
+TEST(attach_does_not_lose_signals_or_leave_the_process_stopped)
+{
+    Counter counter;
+    for (int i = 1; i <= 100; i++) {
+        kill(counter.pid, SIGUSR1);
+        CHECK(proc::attach(counter.pid));
+        CHECK(proc::detach(counter.pid));
+        for (int wait = 0; counter.shared->signals < i && wait < 1000; wait++) usleep(100);
+        CHECK(counter.shared->signals == i);
+    }
+    CHECK(counter.isRunning());
+}
+
+TEST(attach_keeps_a_stopped_process_stopped)
+{
+    Counter counter;
+    kill(counter.pid, SIGSTOP);
+    while (counter.isRunning()) {}
+    CHECK(proc::attach(counter.pid));
+    CHECK(proc::detach(counter.pid));
+    CHECK(!counter.isRunning());
+    kill(counter.pid, SIGCONT);
+    CHECK(counter.isRunning());
+}
+
+TEST(elf_with_bogus_header_sizes)
+{
+    for (int phentsize : {0, 1, 4000, 65535}) {
+        Child child([=](uint8_t* memory) {
+            auto* header = reinterpret_cast<Elf64_Ehdr*>(memory);
+            memcpy(header->e_ident, ELFMAG, SELFMAG);
+            header->e_ident[EI_CLASS] = ELFCLASS64;
+            header->e_phoff = sizeof(Elf64_Ehdr);
+            header->e_phentsize = phentsize;
+            header->e_phnum = 1;
+        });
+        proc::Map map = child.map();
+        elf::ElfMap elf(map);
+        CHECK(elf.segments().empty());
+        CHECK(!elf.getLoadedRegion().isValid());
+    }
+}
+
+TEST(pe_section_names)
+{
+    Child child([](uint8_t* memory) {
+        memset(memory, 0, PAGE);
+        auto* dos = reinterpret_cast<pe::DosHeader*>(memory);
+        dos->magic = pe::DOS_MAGIC;
+        dos->coffHeaderOffset = 0x80;
+        auto* coff = reinterpret_cast<pe::CoffHeader*>(memory + 0x80);
+        coff->signature = pe::PE_SIGNATURE;
+        coff->sectionCount = 2;
+        coff->optionalHeaderSize = 0xF0;
+        auto* magic = reinterpret_cast<uint16_t*>(memory + 0x80 + sizeof(pe::CoffHeader));
+        *magic = pe::PE32PLUS_MAGIC;
+        auto* sections = reinterpret_cast<pe::SectionHeader*>(memory + 0x80 + sizeof(pe::CoffHeader) + 0xF0);
+        memcpy(sections[0].name, ".textbss", 8); // no room for a terminator
+        sections[0].virtualSize = 0x41414141;    // "AAAA"
+        memcpy(sections[1].name, ".CRT", 4);
+        sections[1].virtualSize = 0x10;
+    });
+    proc::Map map = child.map();
+    pe::PeMap pe(map);
+    CHECK(pe.isValid());
+    CHECK(pe.getSections().size() == 2);
+    CHECK(pe.getSections().at(0).name == ".textbss");
+    CHECK(pe.getSection(".textbss").isValid());
+    CHECK(pe.getSection("crt").isValid());
+    CHECK(!pe.getSection(".nope").isValid());
+}
+
+int main()
+{
+    log::setLogLevel(log::LogLevel::Quiet);
+    return test::runAll();
+}

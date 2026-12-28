@@ -14,8 +14,8 @@ namespace fatigue {
     class Patch {
     protected:
         /** Character width of the first colomn in dump outputs */
-        static const size_t labelWidth = sizeof(unsigned long long) + 4; // Max address width + "0x" + ": "
-        static const size_t defaultShowMatches = 5;
+        static constexpr size_t labelWidth = sizeof(unsigned long long) + 4; // Max address width + "0x" + ": "
+        static constexpr size_t defaultShowMatches = 5;
 
         Region m_region{};
 
@@ -34,6 +34,8 @@ namespace fatigue {
 
         /** Not used internally, but can be used to debug multiple matches */
         std::vector<uintptr_t> m_matches{};
+        /** Index of the match in use */
+        size_t m_selected{0};
         std::string dumpPatternAt(long address, Color highlight = Color::Reset) const;
 
     public:
@@ -70,7 +72,7 @@ namespace fatigue {
         Patch(const Region& region, const std::string& pattern, std::function<int(Patch const&)> offset_fn, const std::vector<uint8_t>& patch)
             : m_region(region), m_pattern(pattern), m_offset_fn(offset_fn), m_patch(patch)
         {
-            m_offset = offset();
+            // The offset function may need the found address, so it is only called after init finds it
             init();
         }
         /** @brief Initialize a patch with a region, pattern, offset function, and patch hex string */
@@ -111,6 +113,13 @@ namespace fatigue {
          * or if multiple matches are found (first match is used, but this might be a mistake)
          */
         void find();
+
+        /**
+         * @brief Use another match instead of the first one
+         * @param index Index in matches()
+         * @return true if the patch is valid at that match
+         */
+        bool select(size_t index);
 
         /**
          * @brief Make a copy of the matched data at the address and the original data at the patch address

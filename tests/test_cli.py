@@ -1,0 +1,536 @@
+"""Run the fatigue executable against dummy processes and check what it says and does."""
+
+import json
+import os
+import platform
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import tempfile
+import unittest
+import uuid
+
+FATIGUE = os.environ["FATIGUE"]
+TARGET = os.environ["TARGET"]
+TARGET_NOPIE = os.environ["TARGET_NOPIE"]
+
+
+OK, ERROR, USAGE, PROCESS_NOT_FOUND, ATTACH_FAILED, NOT_FOUND, AMBIGUOUS, MISMATCH, MEMORY, CANCELLED = range(10)
+
+
+def fake_exe():
+    """A minimal PE file with .text at 0x1000 and .data at 0x2000"""
+    data = bytearray(0x3000)
+    data[0:2] = b"MZ"
+    struct.pack_into("<i", data, 0x3C, 0x80)
+    struct.pack_into("<IHHIIIHH", data, 0x80, 0x4550, 0x8664, 2, 0, 0, 0, 0xF0, 0x22)
+    struct.pack_into("<H", data, 0x98, 0x20B)
+    for i, (name, address) in enumerate(((b".text", 0x1000), (b".data", 0x2000))):
+        struct.pack_into("<8sII", data, 0x98 + 0xF0 + i * 40, name, 0x1000, address)
+    data[0x1000:0x3000] = b"\x11" * 0x2000
+    for section in (0x1000, 0x2000):
+        data[section + 0x100:section + 0x110] = bytes(range(0xA0, 0xB0))
+        data[section + 0x200:section + 0x204] = b"\xC1\xC1\x00\xC3"
+    return bytes(data)
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="fatigue test ")  # yes, with spaces
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.state = os.path.join(self.dir, "state")
+        self.env = {**os.environ, "XDG_STATE_HOME": self.state}
+
+    def start(self, *command, **env):
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env={**os.environ, **env})
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        process.address = int(process.stdout.readline(), 16)
+        return process
+
+    def start_exe(self, path="fake.exe", **env):
+        path = os.path.join(self.dir, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as file:
+            file.write(fake_exe())
+        return self.start(TARGET, path, **env)
+
+    def fatigue(self, *args, code=0, **options):
+        options.setdefault("input", b"")
+        result = subprocess.run(
+            [FATIGUE, "-D", "0", *map(str, args)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, env=self.env, **options)
+        output = result.stdout.decode(errors="replace")
+        self.assertEqual(result.returncode, code, output)
+        return output
+
+    def json(self, *args, code=0):
+        """Run with --json, and check that stdout is one JSON object that agrees with the exit code"""
+        result = subprocess.run(
+            [FATIGUE, "-D", "0", "--json", *map(str, args)],
+            capture_output=True, stdin=subprocess.DEVNULL, timeout=30, env=self.env)
+        self.assertEqual(result.returncode, code, result)
+        output = json.loads(result.stdout)
+        self.assertEqual(output["ok"], code == 0)
+        self.assertEqual("error" in output, code != 0)
+        return output
+
+    def undo_files(self):
+        folder = os.path.join(self.state, "fatigue", "undo")
+        return [os.path.join(folder, name) for name in os.listdir(folder)] if os.path.exists(folder) else []
+
+    def exe(self, process, *args, **options):
+        return self.fatigue("-p", process.pid, "-m", "fake.exe", *args, **options)
+
+    def memory(self, process, offset, size):
+        with open(f"/proc/{process.pid}/mem", "rb") as file:
+            file.seek(process.address + offset)
+            return file.read(size)
+
+
+class Reading(CliTest):
+    def test_read(self):
+        process = self.start_exe()
+        for flags in ([], ["-P"]):
+            self.assertIn("A0 A1 A2 A3 ", self.exe(process, "--address", 256, "--read", 4, *flags))
+        self.assertIn("A0 A1 A2 A3 ", self.exe(process, "--address", "0x100", "--read", 4))
+        self.assertIn("A0 A1 A2 A3 ", self.exe(process, "--section", "data", "--address", 256, "--read", 4))
+        self.assertIn("4D 5A ", self.exe(process, "--section", "header", "--address", 0, "--read", 2))
+
+    def test_read_at_pattern_offset(self):
+        process = self.start_exe()
+        self.assertIn(" A4 A5  ", self.exe(process, "--pattern", "A0 A1", "--offset", 4, "--read", 2))
+        self.assertIn(" 11 11  ", self.exe(process, "--pattern", "A0 A1", "--offset", -2, "--read", 2))
+
+    def test_read_past_the_end(self):
+        self.assertIn("past end", self.exe(self.start_exe(), "--address", 4090, "--read", 64, code=MEMORY))
+
+
+class Patching(CliTest):
+    def test_only_the_patched_bytes_change(self):
+        for flags in ([], ["-P"]):
+            for section, base in (("text", 0x1000), ("data", 0x2000)):
+                with self.subTest(flags=flags, section=section):
+                    process = self.start_exe()
+                    expected = bytearray(self.memory(process, 0, 0x3000))
+                    expected[base + 0x103] = 0x90
+                    self.exe(process, "--section", section, "--address", 0x103, "--patch", "90", *flags)
+                    self.assertEqual(self.memory(process, 0, 0x3000), expected)
+
+    def test_section_edges(self):
+        process = self.start_exe()
+        self.exe(process, "--address", 0, "--patch", "90")
+        self.exe(process, "--address", 0xFFF, "--patch", "91")
+        self.assertEqual(self.memory(process, 0xFFF, 2), b"\x00\x90")
+        self.assertEqual(self.memory(process, 0x1FFF, 2), b"\x91\x11")
+
+    def test_nothing_is_written(self):
+        process = self.start_exe()
+        before = self.memory(process, 0, 0x3000)
+        self.exe(process, "--address", 256, "--patch", "90", "--dry-run")
+        self.exe(process, "--address", 256, "--patch", "9", code=USAGE)
+        self.exe(process, "--address", 256, "--patch", "9?", code=USAGE)
+        self.exe(process, "--address", 0xFFF, "--patch", "90 90", code=MEMORY)
+        self.exe(process, "--address", 0x1000, "--patch", "90", code=MEMORY)
+        self.assertEqual(self.memory(process, 0, 0x3000), before)
+        self.assertEqual(self.undo_files(), [])
+
+
+class Patterns(CliTest):
+    def test_patterns(self):
+        process = self.start_exe()
+        self.assertIn("0x201:", self.exe(process, "--pattern", "C1 ?? C3"))
+        self.assertIn("0x100:", self.exe(process, "--pattern", "A0 ?? A2"))
+        self.assertIn("not found", self.exe(process, "--pattern", "11 11 22", code=NOT_FOUND))
+        self.assertIn("valid hex", self.exe(process, "--pattern", "C1 ?", code=USAGE))
+
+
+class Finding(CliTest):
+    def test_path_with_spaces(self):
+        process = self.start_exe("ELDEN RING/fake.exe")
+        self.assertIn("A0 ", self.exe(process, "--address", 256, "--read", 1))
+
+    def test_file_names_win_over_folder_names(self):
+        # Both are mapped, and the folder of the target contains the name of the other file
+        folder = os.path.join(self.dir, "libc.so_Data")
+        os.mkdir(folder)
+        process = self.start(shutil.copy(TARGET, folder))
+        output = self.fatigue("-p", process.pid, "-m", "libc.so", "--section", "map", "--address", 0, "--read", 4)
+        self.assertNotIn("libc.so_Data", output.split("in region")[1])
+
+    def test_long_name(self):
+        name = f"t{uuid.uuid4().hex[:12]}_longer_than_15"  # unique, so that another test run can't match
+        process = self.start(shutil.copy(TARGET, os.path.join(self.dir, name)))
+        for find in (["-p", process.pid], ["-s", name], ["-c", self.dir]):
+            with self.subTest(find=find[0]):
+                self.assertIn("7F 45 4C 46", self.fatigue(*find, "--section", "header", "--address", 0, "--read", 4))
+
+    def test_show_maps_ignores_case(self):
+        self.assertIn("ELDEN RING/fake.exe", self.fatigue("-p", self.start_exe("ELDEN RING/fake.exe").pid, "--show-maps", "elden RING"))
+
+    def test_cmdline_does_not_match_itself(self):
+        name = f"no_such_process_{uuid.uuid4().hex}"  # unique, so that another test run can't match either
+        self.assertIn("Failed to find process", self.fatigue("-T", 0, "-c", name, code=PROCESS_NOT_FOUND))
+        # ...or whatever launched it
+        result = subprocess.run(
+            ["sh", "-c", f'"$0" -T 0 -c {name}; exit $?', FATIGUE], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, PROCESS_NOT_FOUND, result.stdout)
+
+
+class Elf(CliTest):
+    def test_pattern(self):
+        for target in (TARGET, TARGET_NOPIE):
+            with self.subTest(target=target):
+                process = self.start(target)
+                output = self.fatigue("-p", process.pid, "--section", "loaded", "--pattern", "DE AD BE EF 13 37 CA FE")
+                start = int(output.split("Loaded Regions 0x")[1].split("-")[0], 16)
+                self.assertIn(f"{process.address - start:#x}:", output)
+
+    def test_sections(self):
+        for target in (TARGET, TARGET_NOPIE):
+            with self.subTest(target=target):
+                process = self.start(target)
+                sections = {section["name"]: section for section in self.json("-p", process.pid, "--show-sections")["sections"]}
+                self.assertLessEqual({".text", ".data", ".bss", ".rodata"}, set(sections))
+                self.assertTrue(int(sections[".data"]["start"], 16) <= process.address < int(sections[".data"]["end"], 16))
+                output = self.json("-p", process.pid, "--section", "data", "--pattern", "DE AD BE EF 13 37 CA FE", "--read", 8)
+                self.assertEqual(int(output["address"], 16), process.address)
+                # .text is the default, like for PE
+                self.json("-p", process.pid, "--pattern", "DE AD BE EF 13 37 CA FE", code=NOT_FOUND)
+                self.json("-p", process.pid, "--section", ".nope", "--address", 0, code=NOT_FOUND)
+
+    def test_symbols(self):
+        for target in (TARGET, TARGET_NOPIE):
+            with self.subTest(target=target):
+                process = self.start(target)
+                output = self.json("-p", process.pid, "--symbol", "needle", "--read", 4)
+                self.assertEqual((int(output["address"], 16), output["bytes"]), (process.address, "DEADBEEF"))
+                for args in (["--symbol", "needle+0x4"], ["--symbol", "needle", "--offset", 4], ["--symbol", "needle+6", "--offset", -2]):
+                    self.assertEqual(self.json("-p", process.pid, *args, "--read", 2)["bytes"], "1337")
+                by_name = self.json("-p", process.pid, "--symbol", "demo::add(int, int)")
+                self.assertEqual(by_name["region"]["name"], ".text")
+                self.assertEqual(self.json("-p", process.pid, "--symbol", "_ZN4demo3addEii")["address"], by_name["address"])
+                listed = self.json("-p", process.pid, "--show-symbols", "DEMO::")["symbols"]
+                self.assertIn("demo::add(int, int)", [symbol.get("demangled") for symbol in listed])
+                self.json("-p", process.pid, "--symbol", "nope", code=NOT_FOUND)
+                self.json("-p", process.pid, "--symbol", "needle+0x7FFFFFF0", code=MEMORY)
+                self.json("-p", process.pid, "--symbol", "needle+1z", code=USAGE)
+
+    def test_symbols_in_libraries(self):
+        process = self.start(TARGET)
+        output = self.json("-p", process.pid, "-m", "libc.so", "--symbol", "puts")
+        self.assertEqual(output["region"]["name"], ".text")
+        self.json("-p", process.pid, "-m", "libc.so", "--section", "header", "--address", 0, "--read", 4)
+
+    def test_ambiguous_symbols(self):
+        process = self.start(TARGET)
+        output = self.json("-p", process.pid, "--symbol", "duplicate", "--patch", "00", "--yes", code=AMBIGUOUS)
+        self.assertEqual(output["matchCount"], 2)
+        values = {self.json("-p", process.pid, "--symbol", "duplicate", "--match", n, "--read", 1)["bytes"] for n in (1, 2)}
+        self.assertEqual(values, {"B1", "B2"})
+        self.json("-p", process.pid, "--symbol", "duplicate", "--match", 3, "--read", 1, code=NOT_FOUND)
+
+    @unittest.skipUnless(platform.machine() == "x86_64", "the patch is x86 code")
+    def test_patched_code_runs(self):
+        def ask(process):
+            process.send_signal(signal.SIGUSR1)
+            return process.stdout.readline().strip()
+
+        for target in (TARGET, TARGET_NOPIE):
+            for flags in ([], ["-P"]):
+                with self.subTest(target=target, flags=flags):
+                    process = self.start(target)
+                    self.assertEqual(ask(process), "42")
+                    # mov eax, 43; ret
+                    path = os.path.join(self.dir, "answer.mfpatch")
+                    with open(path, "w") as file:
+                        file.write("format = 1\n[process]\nstatus = target\n[patch]\nsymbol = answer\npatch = B8 2B 00 00 00 C3\n")
+                    undo = self.json("--apply", path, "-p", process.pid, "--yes", *flags)["undoFile"]
+                    self.assertEqual(ask(process), "43")
+                    self.fatigue("--undo", undo, *flags)
+                    self.assertEqual(ask(process), "42")
+
+    def test_file_that_changed(self):
+        path = shutil.copy(TARGET, os.path.join(self.dir, "program"))
+        process = self.start(path)
+        os.unlink(path)
+        for replacement in (None, TARGET_NOPIE):
+            if replacement:
+                shutil.copy(replacement, path)
+            output = self.json("-p", process.pid, "--symbol", "needle", "--read", 1, code=NOT_FOUND)
+            self.assertIn("changed" if replacement else "open", output["error"]["message"])
+            self.json("-p", process.pid, "--section", "loaded", "--pattern", "DE AD BE EF 13 37 CA FE")
+
+    def test_damaged_file(self):
+        """Damage the section headers, which aren't in memory, so the file still looks like the same one"""
+        path = shutil.copy(TARGET, os.path.join(self.dir, "program"))
+        with open(path, "rb") as file:
+            original = file.read()
+        start, = struct.unpack_from("<Q", original, 0x28)
+        process = self.start(path)
+        os.unlink(path)  # the running file can't be written
+        for junk in (b"\xFF" * (len(original) - start), b"\x00" * (len(original) - start), b""):
+            with open(path, "wb") as file:
+                file.write(original[:start] + junk)
+            for args in (["--show-sections"], ["--show-symbols", "e"], ["--symbol", "needle"]):
+                result = subprocess.run([FATIGUE, "-p", str(process.pid), *args], capture_output=True, timeout=30)
+                self.assertIn(result.returncode, (OK, NOT_FOUND, MEMORY), result)
+
+
+    def test_patching_needs_confirmation(self):
+        process = self.start(TARGET)
+        find = ("-p", process.pid, "--section", "data", "--pattern", "DE AD BE EF 13 37 CA FE", "--patch", "90")
+        self.assertEqual(self.json(*find, code=CANCELLED)["error"]["code"], "cancelled")
+        self.fatigue(*find, code=CANCELLED)
+        self.fatigue(*find, code=CANCELLED, input=b"n\n")
+        self.assertEqual(self.memory(process, 0, 2), b"\xDE\xAD")
+        self.fatigue(*find, input=b"y\n")
+        self.assertEqual(self.memory(process, 0, 2), b"\x90\xAD")
+        self.fatigue("-p", process.pid, "--section", "data", "--pattern", "90 AD BE EF 13 37 CA FE", "--patch", "91", "--yes")
+        self.assertEqual(self.memory(process, 0, 2), b"\x91\xAD")
+
+
+class Selecting(CliTest):
+    """Making sure that a patch goes where it should: --match and --expect"""
+
+    def test_ambiguous_patterns_are_not_patched(self):
+        process = self.start_exe()
+        before = self.memory(process, 0, 0x3000)
+        output = self.json("-p", process.pid, "-m", "fake.exe", "--pattern", "11 11 11 11", "--patch", "90", code=AMBIGUOUS)
+        self.assertGreater(output["matchCount"], 100)
+        self.assertEqual(len(output["matches"]), 100)
+        self.exe(process, "--pattern", "11 11 11 11", "--patch", "90", "--dry-run", code=AMBIGUOUS)
+        self.assertEqual(self.memory(process, 0, 0x3000), before)
+
+    def test_match(self):
+        process = self.start_exe()
+        self.assertIn("match 3 of", self.exe(process, "--pattern", "11 11", "--match", 3, "--patch", "90", "-v"))
+        self.assertEqual(self.memory(process, 0x1000, 4), b"\x11\x11\x90\x11")
+        self.exe(process, "--pattern", "A0 A1", "--match", 2, "--patch", "90", code=NOT_FOUND)
+
+    def test_expect(self):
+        process = self.start_exe()
+        self.assertIn("A0 A1", self.exe(process, "--address", 256, "--expect", "A0 A2", "--patch", "90", code=MISMATCH))
+        self.exe(process, "--address", 256, "--expect", "A0 A2", "--patch", "90", "--dry-run", code=MISMATCH)
+        self.assertEqual(self.memory(process, 0x1100, 2), b"\xA0\xA1")
+        self.exe(process, "--address", 256, "--expect", "A0 ?? A2", "--patch", "90")
+        self.assertEqual(self.memory(process, 0x1100, 2), b"\x90\xA1")
+
+
+class Json(CliTest):
+    def test_read(self):
+        process = self.start_exe()
+        output = self.json("-p", process.pid, "-m", "fake.exe", "--pattern", "A0 A1", "--offset", 2, "--read", 3)
+        self.assertEqual(output["action"], "read")
+        self.assertEqual(output["process"]["pid"], process.pid)
+        self.assertEqual(output["region"]["name"], ".text")
+        self.assertEqual(int(output["address"], 16), process.address + 0x1102)
+        self.assertEqual((output["offset"], output["size"], output["bytes"]), ("0x102", 3, "A2A3A4"))
+
+    def test_patch(self):
+        process = self.start_exe()
+        args = ("-p", process.pid, "-m", "fake.exe", "--address", 256, "--patch", "90 91")
+        output = self.json(*args, "--dry-run")
+        self.assertEqual((output["original"], output["patch"], output["dryRun"]), ("A0A1", "9091", True))
+        self.assertNotIn("undoFile", output)
+        output = self.json(*args)
+        self.assertEqual(self.undo_files(), [output["undoFile"]])
+
+    def test_search_and_maps(self):
+        process = self.start_exe('odd "name\\ \u00e9/fake.exe')
+        self.assertEqual(self.json("-p", process.pid, "-m", "fake.exe", "--pattern", "A0 A1")["matches"], ["0x100"])
+        maps = self.json("-p", process.pid, "--show-maps", "fake.exe")["maps"]
+        self.assertEqual([entry["perms"] for entry in maps], ["r--p", "r-xp", "rw-p"])
+        self.assertTrue(maps[0]["name"].endswith('odd "name\\ \u00e9/fake.exe'))
+        self.assertEqual(self.json("-p", process.pid)["action"], "find-process")
+
+    def test_invalid_utf8(self):
+        path = os.path.join(self.dir.encode(), b"bad\xff")
+        process = self.start(shutil.copy(TARGET.encode(), path))
+        self.assertTrue(self.json("-p", process.pid)["process"]["cmdline"].endswith("bad\ufffd"))
+
+    def test_errors(self):
+        self.assertEqual(self.json("--nope", code=USAGE)["error"]["code"], "usage")
+        self.assertEqual(self.json("-p", 999999999, code=PROCESS_NOT_FOUND)["error"]["code"], "process_not_found")
+        self.assertEqual(self.json("-p", self.start_exe().pid, "-m", "nope", "--address", 0, code=NOT_FOUND)["error"]["code"], "not_found")
+
+
+class Undo(CliTest):
+    def patch(self, process, *args):
+        return self.json("-p", process.pid, "-m", "fake.exe", *args)["undoFile"]
+
+    def test_undo(self):
+        for flags in ([], ["-P"]):
+            process = self.start_exe()
+            before = self.memory(process, 0, 0x3000)
+            first = self.patch(process, "--address", 0x103, "--patch", "90 91 92")
+            second = self.patch(process, "--section", "data", "--address", 0, "--patch", "93")
+            self.fatigue("--undo", first, "--dry-run", *flags)
+            self.assertNotEqual(self.memory(process, 0x1103, 3), before[0x1103:0x1106])
+            self.fatigue("--undo", first, *flags)
+            self.assertEqual(self.json("--undo", second, *flags)["changes"][0]["patch"], "11")
+            self.assertEqual(self.memory(process, 0, 0x3000), before)
+            self.fatigue("--undo", first, *flags, code=MISMATCH)  # already undone
+
+    def test_file_is_private(self):
+        path = self.patch(self.start_exe(), "--address", 0, "--patch", "90")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_changed_bytes_are_left_alone(self):
+        process = self.start_exe()
+        path = self.patch(process, "--address", 256, "--patch", "90 91")
+        self.exe(process, "--address", 257, "--patch", "77")
+        self.fatigue("--undo", path, code=MISMATCH)
+        self.assertEqual(self.memory(process, 0x1100, 2), b"\x90\x77")
+
+    def test_other_process(self):
+        process = self.start_exe()
+        path = self.patch(process, "--address", 256, "--patch", "90")
+        with open(path) as file:
+            text = file.read()
+        # The same PID, but started at another time or boot
+        for key in ("start-time", "boot-id"):
+            changed = os.path.join(self.dir, "changed")
+            with open(changed, "w") as file:
+                file.write("\n".join(f"{key} = 1" if line.startswith(key) else line for line in text.splitlines()))
+            self.fatigue("--undo", changed, code=PROCESS_NOT_FOUND)
+        self.assertEqual(self.memory(process, 0x1100, 1), b"\x90")
+        process.kill()
+        process.wait()
+        self.fatigue("--undo", path, code=PROCESS_NOT_FOUND)
+
+    def test_no_patch_without_undo_file(self):
+        with open(self.state, "w"):
+            pass  # a file where the folder should be
+        process = self.start_exe()
+        self.exe(process, "--address", 256, "--patch", "90", code=ERROR)
+        self.assertEqual(self.memory(process, 0x1100, 1), b"\xA0")
+        self.exe(process, "--address", 256, "--patch", "90", "--no-undo")
+        self.assertEqual(self.memory(process, 0x1100, 1), b"\x90")
+
+    def test_invalid_files(self):
+        self.fatigue("--undo", os.path.join(self.dir, "missing"), code=ERROR)
+        self.fatigue("--undo", self.dir, code=ERROR)
+        self.assertIn("line 1", self.fatigue("--undo", TARGET, code=ERROR))
+
+
+class Apply(CliTest):
+    HEADER = "format = 1\nname = Test\n[process]\nstatus = target\nmap = fake.exe\n"
+    FIRST = "[patch first]\npattern = A0 A1 A2\noffset = 1\nexpect = A1\npatch = 90 91\n"
+    SECOND = "[patch]\nsection = .data\naddress = 0x10\npatch = 92\n"
+
+    def file(self, *parts):
+        path = os.path.join(self.dir, "test.mfpatch")
+        with open(path, "w") as file:
+            file.write("".join(parts))
+        return path
+
+    def assert_refused(self, process, code, *parts):
+        before = self.memory(process, 0, 0x3000)
+        output = self.json("--apply", self.file(*parts), "-p", process.pid, code=code)
+        self.assertEqual(self.memory(process, 0, 0x3000), before)
+        self.assertEqual(self.undo_files(), [])
+        return output
+
+    def test_apply_and_undo(self):
+        for flags in ([], ["-P"]):
+            process = self.start_exe()
+            before = self.memory(process, 0, 0x3000)
+            expected = bytearray(before)
+            expected[0x1101:0x1103] = b"\x90\x91"
+            expected[0x2010] = 0x92
+            path = self.file(self.HEADER, self.FIRST, self.SECOND)
+            self.fatigue("--apply", path, "-p", process.pid, "--dry-run", *flags)
+            self.assertEqual(self.memory(process, 0, 0x3000), before)
+            output = self.json("--apply", path, "-p", process.pid, *flags)
+            self.assertEqual([patch["name"] for patch in output["patches"]], ["first", "2"])
+            self.assertEqual(self.memory(process, 0, 0x3000), expected)
+            self.fatigue("--undo", output["undoFile"], *flags)
+            self.assertEqual(self.memory(process, 0, 0x3000), before)
+
+    def test_process_from_file(self):
+        name = "t" + uuid.uuid4().hex[:12]  # unique, so that another test run can't match
+        exe = os.path.join(self.dir, "fake.exe")
+        with open(exe, "wb") as file:
+            file.write(fake_exe())
+        process = self.start(shutil.copy(TARGET, os.path.join(self.dir, name)), exe)
+        self.fatigue("--apply", self.file(self.HEADER.replace("target", name), self.FIRST))
+        self.assertEqual(self.memory(process, 0x1101, 2), b"\x90\x91")
+
+    def test_nothing_changes_if_one_patch_is_wrong(self):
+        process = self.start_exe()
+        for code, bad in (
+            (MISMATCH, self.SECOND + "expect = 12\n"),
+            (NOT_FOUND, self.SECOND.replace(".data", ".nope")),
+            (NOT_FOUND, "[patch]\npattern = 77 78\npatch = 00\n"),
+            (AMBIGUOUS, "[patch]\npattern = 11 11\npatch = 00\n"),
+            (MEMORY, self.SECOND.replace("0x10", "0x1000")),
+            (ERROR, "[patch]\naddress = 0x102\npatch = 00\n"),  # overlaps the first
+            (ERROR, "[patch]\naddress = 0x102\n"),
+        ):
+            with self.subTest(bad=bad):
+                self.assert_refused(process, code, self.HEADER, self.FIRST, bad)
+        output = self.assert_refused(process, MISMATCH, self.HEADER, self.FIRST, self.SECOND, "expect = 12\n")
+        self.assertIn("Patch 2", output["error"]["message"])
+        self.assertEqual(len(output["patches"]), 2)
+
+    def test_failed_write_is_rolled_back(self):
+        process = self.start_exe(UNWRITABLE_DATA="1")
+        output = self.assert_refused(process, MEMORY, self.HEADER, self.FIRST, self.SECOND)
+        self.assertIn("nothing was changed", output["error"]["message"])
+
+    def test_adjacent_patches_are_allowed(self):
+        process = self.start_exe()
+        path = self.file(self.HEADER, "[patch]\naddress = 0x100\npatch = 90\n[patch]\naddress = 0x101\npatch = 91\n")
+        self.fatigue("--apply", path, "-p", process.pid)
+        self.assertEqual(self.memory(process, 0x1100, 3), b"\x90\x91\xA2")
+
+    def test_undo_and_patch_files_are_not_mixed_up(self):
+        process = self.start_exe()
+        path = self.file(self.HEADER, self.FIRST)
+        undo = self.json("--apply", path, "-p", process.pid)["undoFile"]
+        self.fatigue("--undo", path, code=ERROR)
+        self.fatigue("--apply", undo, code=ERROR)
+        self.fatigue("--apply", path, "--patch", "90", code=USAGE)
+        self.fatigue("--apply", path, "--undo", undo, code=USAGE)
+
+
+class Sections(CliTest):
+    def test_show_pe_sections(self):
+        process = self.start_exe()
+        sections = self.json("-p", process.pid, "-m", "fake.exe", "--show-sections")["sections"]
+        self.assertEqual([section["name"] for section in sections], [".text", ".data"])
+        self.assertEqual(int(sections[0]["start"], 16), process.address + 0x1000)
+        self.json("-p", process.pid, "-m", "fake.exe", "--symbol", "main", code=NOT_FOUND)
+
+
+class Errors(CliTest):
+    def test_missing_process(self):
+        self.assertIn("does not exist", self.fatigue("-p", 999999999, "--address", 0, "--read", 1, code=PROCESS_NOT_FOUND))
+
+    def test_bad_arguments(self):
+        for args in (["--address", "12x"], ["--address", "-5"], ["--address", ""], ["--pattern", "AA", "--offset", "x"],
+                     ["--address", 0, "--read", 0], ["--read", 1], ["--address", 0, "--expect", "90"],
+                     ["--address", 0, "--match", 1], ["--pattern", "AA", "--match", 0], ["--pattern", "?? AA"],
+                     ["--address", 0, "--symbol", "x"], ["--symbol", "x", "--section", "data"], ["--show-sections", "--address", 0],
+                     ["--show-symbols", ""], ["--undo", "x"], ["--json", "-i"], ["--nope"]):
+            with self.subTest(args=args):
+                self.fatigue("-p", os.getpid(), *args, code=USAGE)
+
+    def test_attach_explains_ptrace_scope(self):
+        try:
+            with open("/proc/sys/kernel/yama/ptrace_scope") as file:
+                restricted = int(file.read()) > 0
+        except FileNotFoundError:
+            restricted = False
+        if not restricted or os.geteuid() == 0:
+            self.skipTest("ptrace is not restricted here")
+        process = self.start(TARGET, RESTRICT_PTRACE="1")
+        self.assertIn("ptrace_scope", self.fatigue("-p", process.pid, "--address", 0, "--read", 1, code=ATTACH_FAILED))
+
+
+if __name__ == "__main__":
+    unittest.main()

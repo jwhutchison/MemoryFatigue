@@ -1,3 +1,6 @@
+#include <cctype>
+#include <cstring>
+#include <stdexcept>
 #include "utils.hpp"
 
 namespace fatigue {
@@ -38,56 +41,29 @@ namespace fatigue {
             if (!haystack || !needle || haystackSize < 1 || needleSize < 1)
                 return found;
 
+            if (needleSize > haystackSize)
+                return found;
+
             const uint8_t* h = static_cast<const uint8_t*>(haystack);
             const uint8_t* n = static_cast<const uint8_t*>(needle);
 
-            for (uintptr_t i = 0; i < haystackSize; /* increment in loop */)
+            // Last position where the whole needle still fits
+            const size_t last = haystackSize - needleSize;
+
+            for (size_t i = 0; i <= last; i++)
             {
-                // While comparing the needle against the haystack, we look at the next few haystack bytes,
-                // so we might as well consider the next possible match while we are looking at this one.
-                // If we see the first byte of the needle, we can skip ahead to that byte in the next iteration,
-                // and if we don't see the first byte (match or break), we can skip ahead as far as we've looked
-                // 0 means we haven't seen it; >0 means we have, so don't change it again
-                int inc = 0;
+                // The first byte is never a wildcard, so jump straight to the next place it appears
+                const void* next = std::memchr(h + i, n[0], last - i + 1);
+                if (!next) break;
+                i = static_cast<const uint8_t*>(next) - h;
 
-                // Check each byte in the needle against the haystack starting at i
-                for (uintptr_t j = 0; j < needleSize; j++)
-                {
-                    // If the needle byte is a mask wildcard, skip checks
-                    bool masked = mask.length() > j && mask.at(j) == '?';
+                size_t j = 1;
+                while (j < needleSize && ((j < mask.size() && mask[j] == '?') || n[j] == h[i + j])) j++;
 
-                    // If current haystack byte is the same as the first needle byte, set inc for next iteration
-                    if (!masked && j > 0 && h[i + j] == n[0]) {
-                        // Only set the inc if we haven't seen it yet
-                        if (inc == 0) inc = j;
-                    }
-
-                    // if the current needle byte is not the same as the haystack byte, range is not a match
-                    if (!masked && n[j] != h[i + j])
-                    {
-                        // Never saw the first byte of the needle, so skip ahead to the next byte
-                        if (inc == 0) inc = j + 1;
-
-                        break;
-                    }
-
-                    // If we've reached the end of the needle, we have a match
-                    if (j == needleSize - 1)
-                    {
-                        // Never saw the first byte of the needle, so skip ahead to the next byte
-                        if (inc == 0) inc = j + 1;
-
-                        // Add the offset of the match to the result
-                        found.push_back(i);
-
-                        // If we only want the first match, return now
-                        if (first)
-                            return found;
-                    }
+                if (j == needleSize) {
+                    found.push_back(i);
+                    if (first) return found;
                 }
-
-                // Skip ahead to the next instance of the first byte if found in the needle, or the next byte
-                i += inc > 0 ? inc : 1;
             }
 
             return found;
@@ -113,11 +89,11 @@ namespace fatigue {
         {
             std::string out = std::string(str);
 
-            out.erase(out.begin(), std::find_if(out.begin(), out.end(), [](char ch) {
-                return std::isprint(ch) && !std::isspace(ch);
+            out.erase(out.begin(), std::find_if(out.begin(), out.end(), [](unsigned char ch) {
+                return ch > ' ' && ch != 0x7F; // anything above is part of a UTF-8 character
             }));
-            out.erase(std::find_if(out.rbegin(), out.rend(), [](char ch) {
-                return std::isprint(ch) && !std::isspace(ch);
+            out.erase(std::find_if(out.rbegin(), out.rend(), [](unsigned char ch) {
+                return ch > ' ' && ch != 0x7F; // anything above is part of a UTF-8 character
             }).base(), out.end());
 
             return out;
@@ -133,13 +109,23 @@ namespace fatigue {
 
 
     namespace hex {
+        bool matches(const std::vector<uint8_t>& data, std::string_view hex)
+        {
+            const search::Pattern pattern = search::parsePattern(hex);
+            if (pattern.bytes.empty() || pattern.bytes.size() != data.size()) return false;
+            for (size_t i = 0; i < data.size(); i++) {
+                if (pattern.mask[i] != '?' && pattern.bytes[i] != data[i]) return false;
+            }
+            return true;
+        }
+
         bool isValid(std::string_view hex, bool strict)
         {
             // Remove spaces (so that count is accurate)
             std::string in = string::compact(hex);
 
             // Must be an even number of characters
-            if (in.empty() && in.size() % 2 != 0) return false;
+            if (in.empty() || in.size() % 2 != 0) return false;
 
             // Must not contain wildcards if strict
             if (strict && in.find('?') != std::string::npos) return false;
@@ -183,7 +169,7 @@ namespace fatigue {
             if (!isValid(hex))
                 return "";
 
-            std::string in = string::toUpper(hex);
+            std::string in = string::toUpper(string::compact(hex));
 
             std::string out;
             out.reserve(in.size() + in.size() / 2);
@@ -206,8 +192,7 @@ namespace fatigue {
             out.reserve(length);
             // For each byte, if printable, add to result, else add '.'
             for (std::size_t i = 0; i < length; ++i) {
-                char byte = static_cast<char>(bytes[i]);
-                out += std::isprint(byte) ? byte : '.';
+                out += std::isprint(bytes[i]) ? static_cast<char>(bytes[i]) : '.';
             }
 
             return out;

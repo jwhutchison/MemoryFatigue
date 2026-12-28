@@ -39,7 +39,7 @@ namespace fatigue {
             ));
         }
 
-        if (m_address + offset() < 0) {
+        if (static_cast<ssize_t>(patchAddress()) < 0) {
             logWarning(std::format(
                 "Patch address {:#x} + offset {} is negative (this is probably a mistake)",
                 m_address, offset()
@@ -50,6 +50,7 @@ namespace fatigue {
     void Patch::find()
     {
         m_address = 0;
+        m_selected = 0;
         m_found = false;
 
         if (m_region.isValid()) {
@@ -76,7 +77,7 @@ namespace fatigue {
                     "Patch found {} matches for pattern (pattern may be too loose):\n"
                     "  Region: {}\n"
                     "  Pattern: {}\n"
-                    "  Using first match at {:#x}\n"
+                    "  First match at {:#x}\n"
                     "  Also matched at {}{}",
                     m_matches.size(), m_region.toString(), m_pattern, m_address,
                     show, (m_matches.size() > defaultShowMatches ? "..." : "")
@@ -92,6 +93,17 @@ namespace fatigue {
         }
     }
 
+    bool Patch::select(size_t index)
+    {
+        if (m_applied || index >= m_matches.size()) return false;
+
+        m_selected = index;
+        m_address = m_matches.at(index);
+        m_found = true;
+        backup();
+        return isValid();
+    }
+
     void Patch::backup()
     {
         if (!isValid()) return;
@@ -104,8 +116,15 @@ namespace fatigue {
             m_region.read(m_address, m_matched.data(), patternSize());
         }
 
+        if (m_patch.empty()) return;
+
         m_original.resize(m_patch.size());
-        m_region.read(patchAddress(), m_original.data(), m_patch.size());
+        if (m_region.read(patchAddress(), m_original.data(), m_patch.size()) != static_cast<ssize_t>(m_patch.size())) {
+            // Part of the target isn't mapped, so this can't be patched or restored safely
+            logWarning(std::format("Patch target at {:#x} is not fully readable", patchAddress()));
+            m_original.clear();
+            m_found = false;
+        }
     }
 
     // Application
@@ -132,7 +151,7 @@ namespace fatigue {
         if (m_applied) return true;
 
         // Apply the patch
-        if (m_region.write(patchAddress(), m_patch.data(), m_patch.size()) != m_patch.size()) {
+        if (m_region.write(patchAddress(), m_patch.data(), m_patch.size()) != static_cast<ssize_t>(m_patch.size())) {
             logWarning("Failed to write patch data");
             return false;
         }
@@ -158,7 +177,7 @@ namespace fatigue {
         if (!m_applied) return true;
 
         // Restore the patch
-        if (m_region.write(patchAddress(), m_original.data(), m_original.size()) != m_original.size()) {
+        if (m_region.write(patchAddress(), m_original.data(), m_original.size()) != static_cast<ssize_t>(m_original.size())) {
             logWarning("Failed to write original data");
             return false;
         }
@@ -230,9 +249,9 @@ namespace fatigue {
             } else if (m_matches.size() > 1) {
                 out << Color::Yellow << "Multiple matches ✔ " << Color::Reset << std::endl
                     << std::format("{:{}s}", "", labelWidth)
-                    << "Check Patch.matches(); pattern may be too loose" << std::endl
+                    << "Pattern may be too loose" << std::endl
                     << std::format("{:{}s}", "", labelWidth)
-                    << std::format("Using first match at {:#x}", m_address);
+                    << std::format("Using match {} of {} at {:#x}", m_selected + 1, m_matches.size(), m_address);
             } else {
                 out << Color::BrightBlue << "Found ✔" << Color::Reset;
             }
@@ -246,7 +265,10 @@ namespace fatigue {
 
                 // If multiple matches, print the first few
                 if (m_matches.size() > 1) {
-                    for (size_t i = 1; i < showMatches && i < m_matches.size(); i++) {
+                    size_t shown = 1;
+                    for (size_t i = 0; shown < showMatches && i < m_matches.size(); i++) {
+                        if (i == m_selected) continue;
+                        shown++;
                         out << dumpPatternAt(m_matches.at(i), Color::Yellow);
                     }
                     if (m_matches.size() > showMatches) {
@@ -337,23 +359,32 @@ namespace fatigue {
             // (patch size is an int, so division will floor the result, add 1 to for the padding)
             size_t contextSize = ((m_patch.size() / 16) + 1) * 16;
             size_t contextPadding = (contextSize - m_patch.size()) / 2;
-            uintptr_t contextAddress = patchAddress() - contextPadding;
+            ssize_t contextAddress = static_cast<ssize_t>(patchAddress()) - static_cast<ssize_t>(contextPadding);
 
-            // Read the context
+            // Read the context, but only the part of it that is inside the region and readable
             std::vector<uint8_t> context(contextSize);
-            m_region.read(contextAddress, context.data(), context.size());
+            ssize_t contextStart = std::max<ssize_t>(contextAddress, 0);
+            ssize_t contextEnd = contextAddress + static_cast<ssize_t>(contextSize);
+            if (m_region.enforceBounds) contextEnd = std::min(contextEnd, static_cast<ssize_t>(m_region.size()));
+            ssize_t contextRead = contextEnd > contextStart
+                ? m_region.tryRead(contextStart, context.data() + (contextStart - contextAddress), contextEnd - contextStart)
+                : -1;
+            contextEnd = contextStart + std::max<ssize_t>(contextRead, 0);
 
             // Show the context with patch bytes in []
             for (size_t i = 0; i < context.size();) {
                 out << Color::Dim
-                    << std::format("{:{}s}", std::format("{:#x}: ", contextAddress + i), labelWidth)
+                    << std::format("{:{}s}", std::format("{:#x}: ", contextAddress + static_cast<ssize_t>(i)), labelWidth)
                     << Color::Reset;
 
                 for (std::size_t j = 0; j < 16; j++, i++) {
-                    bool isPatch = (contextAddress + i) >= patchAddress() && (contextAddress + i) < patchAddress() + m_patch.size();
+                    ssize_t address = contextAddress + static_cast<ssize_t>(i);
+                    ssize_t patchStart = patchAddress();
+                    bool isPatch = address >= patchStart && address < patchStart + static_cast<ssize_t>(m_patch.size());
 
                     if (isPatch) out << (m_applied ? Color::Green : Color::Yellow) << "[";
-                    out << hex::toHex(&context.at(i), sizeof(uint8_t));
+                    if (address >= contextStart && address < contextEnd) out << hex::toHex(&context.at(i), sizeof(uint8_t));
+                    else out << "--"; // outside of the region
                     if (isPatch) out << "]" << Color::Reset;
                     out << " ";
                 }
