@@ -50,13 +50,13 @@ namespace fatigue {
         Region(pid_t pid, uintptr_t start, uintptr_t end)
             : method(getAccessMethod()), pid(pid), start(start), end(end) {}
         Region(pid_t pid, uintptr_t start, uintptr_t end, const std::string& name)
-            : method(getAccessMethod()), pid(pid), start(start), end(end), name(name) {}
+            : method(getAccessMethod()), name(name), pid(pid), start(start), end(end) {}
         ~Region() = default;
 
         /** Get the size of the region in bytes */
         inline size_t size() const { return end - start; }
         /** Check if the region is valid */
-        inline bool isValid() const { return pid > 0 && start >= 0 && end > 0 && end > start; }
+        inline bool isValid() const { return pid > 0 && end > start; }
         /** Check if an address is within the region */
         inline bool contains(uintptr_t address) const { return address >= start && address < end; }
 
@@ -72,8 +72,15 @@ namespace fatigue {
          * @param offset Offset from the start of the region
          * @param buffer Buffer to read into
          * @param size Number of bytes to read
+         * @return Number of bytes read; less than size if the end of the range is not readable
+         * @throws std::out_of_range if out of bounds, std::runtime_error if nothing could be read
          */
         ssize_t read(ssize_t offset, void* buffer, size_t size) const;
+        /**
+         * @brief Read memory without bounds checks, logging, or exceptions
+         * @return Number of bytes read (may be less than size), or -1 with errno set if nothing could be read
+         */
+        ssize_t tryRead(ssize_t offset, void* buffer, size_t size) const;
         /**
          * @brief Write memory to the region
          * @param offset Offset from the start of the region
@@ -105,6 +112,7 @@ namespace fatigue {
         }
 
         // Pattern scanning
+        // Unreadable pages inside the region (e.g. gaps between segments) are skipped
 
         /**
          * Find a pattern in the region using a byte literal and a mask

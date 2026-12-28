@@ -8,6 +8,9 @@
 #include "Region.hpp"
 
 namespace fatigue::proc {
+    /** The kernel truncates the Name in /proc/[pid]/status to this many characters */
+    const size_t STATUS_NAME_MAX = 15;
+
     class Map : public Region
     {
     public:
@@ -28,7 +31,7 @@ namespace fatigue::proc {
         inline bool isShared() const { return !perms.empty() && perms.at(3) == 's'; }
 
         inline bool isAnonymous() const { return name.empty(); }
-        inline bool isPsuedo() const { return !perms.empty() && name.at(0) == '['; }
+        inline bool isPsuedo() const { return name.starts_with('['); }
         inline bool isFile() const { return !isAnonymous() && !isPsuedo(); }
 
         inline std::string toString() const
@@ -55,7 +58,7 @@ namespace fatigue::proc {
     std::string getStatusName(pid_t pid);
 
     /**
-     * Get process cmdline by PID from /proc/[pid]/cmdline
+     * Get process cmdline by PID from /proc/[pid]/cmdline, with spaces between arguments
      */
     std::string getCmdline(pid_t pid);
 
@@ -86,11 +89,12 @@ namespace fatigue::proc {
      * Matches any substring from anywhere in cmdline, so more specificity is
      * better to prvent false positives For strict matching to
      * /proc/[pid]/cmdline, use getProcessId()
+     * Note: All cmdline searches ignore this process and its ancestors (e.g. the shell that started it)
      */
     pid_t getProcessIdByCmdlineContains(const std::string& cmdline);
 
     /**
-     * Get a process ID by strict matching /proc/[pid]/status Name
+     * Get a process ID by strict matching /proc/[pid]/status Name (long names are truncated to match)
      */
     pid_t getProcessIdByStatusName(const std::string& cmdline);
 
@@ -126,13 +130,19 @@ namespace fatigue::proc {
     std::vector<Map> getMapsEndsWith(pid_t pid, const std::string& name);
 
     /**
-     * Find the first map in /proc/[pid]/maps that has a pathname that contains the provided name
+     * Find the map in /proc/[pid]/maps that best matches the provided name: the exact file name if possible,
+     * then a file name that contains it, then anywhere in the pathname
      */
     Map findMap(pid_t pid, const std::string& name);
     /**
      * Find the first map in /proc/[pid]/maps that has a pathname that ends with the provided name
      */
     Map findMapEndsWith(pid_t pid, const std::string& name);
+    /**
+     * Find the map for the main executable of a process, Windows or native
+     * @param hint: optional name or path to try if the process's own names don't match a file
+     */
+    Map findMainMap(pid_t pid, const std::string& hint = "");
 
     /**
      * Attach to a process using ptrace, allowing read and write access to memory

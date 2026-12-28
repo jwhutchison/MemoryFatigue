@@ -35,6 +35,7 @@ namespace fatigue::elf {
         ElfHeader m_header{0};
         std::vector<ElfSegmentHeader> m_segments{};
         std::vector<uint8_t> m_sharedStrings{};
+        uintptr_t m_bias{0};
     public:
         ElfMap() = default;
         ElfMap(proc::Map& map, bool autoInit = true) : proc::Map(map) {
@@ -47,6 +48,12 @@ namespace fatigue::elf {
         ElfHeader header() const { return m_header; }
         std::vector<ElfSegmentHeader> segments() const { return m_segments; }
         std::vector<uint8_t> sharedStrings() const { return m_sharedStrings; }
+
+        /**
+         * @brief Difference between the addresses in the ELF headers and the addresses in memory
+         * The load address for PIE executables and shared libraries, 0 for non-PIE executables
+         */
+        uintptr_t bias() const { return m_bias; }
 
         void init();
 

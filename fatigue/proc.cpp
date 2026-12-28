@@ -1,9 +1,15 @@
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <set>
+#include <sstream>
 #include <sys/ptrace.h>
 #include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include "fatigue.hpp"
 #include "log.hpp"
 
@@ -17,7 +23,8 @@ namespace fatigue::proc {
         std::filesystem::path path = std::format("/proc/{}/status", pid);
         std::ifstream file(path);
         if (!file.is_open()) {
-            logError(std::format("Error opening {}", path.c_str()));
+            // Not an error: processes can exit at any time, e.g. while searching for one
+            logDebug(std::format("Could not open {}", path.c_str()));
             return status;
         }
 
@@ -62,83 +69,87 @@ namespace fatigue::proc {
         return "";
     }
 
-    std::string getCmdline(pid_t pid)
+    /** Read /proc/[pid]/cmdline as is, with a null after each argument */
+    static std::string readCmdline(pid_t pid)
     {
         if (pid <= 0) return "";
 
-        std::filesystem::path path = std::format("/proc/{}/cmdline", pid);
-        std::ifstream file(path);
+        std::ifstream file(std::format("/proc/{}/cmdline", pid));
         if (!file.is_open()) {
-            logError(std::format("Error opening {}", path.c_str()));
+            // Not an error: processes can exit at any time, e.g. while searching for one
+            logDebug(std::format("Could not open /proc/{}/cmdline", pid));
             return "";
         }
 
-        try {
-            std::string buffer;
-            std::getline(file, buffer);
-            return string::trim(buffer);
-        } catch (const std::exception& e) {
-            logError(std::format("Error reading {}: {}", path.c_str(), e.what()));
-            return "";
-        }
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    }
+
+    std::string getCmdline(pid_t pid)
+    {
+        std::string cmdline = readCmdline(pid);
+        std::replace(cmdline.begin(), cmdline.end(), '\0', ' ');
+        return string::trim(cmdline);
     }
 
     // Process ID
 
-    pid_t getProcessID(const std::string& processName, std::function<bool(pid_t)> filter)
+    pid_t getProcessId(const std::string& processName, std::function<bool(pid_t)> filter)
     {
         if (processName.empty()) return 0;
 
-        pid_t pid = 0;
-
-        const std::filesystem::path proc{"/proc/"};
-        for (auto const& entry : std::filesystem::directory_iterator{proc}) {
-            if (entry.is_directory()) {
-                pid_t entryPid = atoi(entry.path().filename().c_str());
-                if (entryPid > 0) {
-                    if (filter(entryPid)) {
-                        pid = entryPid;
-                        break;
-                    }
-                }
-            }
-
+        std::error_code error;
+        for (auto const& entry : std::filesystem::directory_iterator{"/proc/", error}) {
+            pid_t entryPid = atoi(entry.path().filename().c_str());
+            if (entryPid > 0 && filter(entryPid)) return entryPid;
         }
 
-        return pid;
+        return 0;
+    }
+
+    /**
+     * Get this process and everything that launched it (e.g. shell, sudo)
+     * What we are searching for is usually in their cmdlines as our own argument, so they would match themselves
+     */
+    static std::set<pid_t> getSelfAndAncestors()
+    {
+        std::set<pid_t> pids;
+        pid_t pid = getpid();
+        while (pid > 0 && pids.insert(pid).second) {
+            auto status = getStatus(pid);
+            pid = status.contains("PPid") ? atoi(status["PPid"].c_str()) : 0;
+        }
+        return pids;
+    }
+
+    static pid_t getProcessIdByCmdline(const std::string& cmdline, std::function<bool(const std::string&)> matches)
+    {
+        const std::set<pid_t> ignore = getSelfAndAncestors();
+        return getProcessId(cmdline, [&](pid_t checkPid) {
+            return !ignore.contains(checkPid) && matches(getCmdline(checkPid));
+        });
     }
 
     pid_t getProcessId(const std::string& cmdline) {
-        return getProcessID(cmdline, [&](const int checkPid) {
-            return getCmdline(checkPid) == cmdline;
-        });
+        return getProcessIdByCmdline(cmdline, [&](const std::string& check) { return check == cmdline; });
     }
 
     pid_t getProcessIdByStatusName(const std::string& processName)
     {
-        return getProcessID(processName, [&](const int checkPid) {
-            return getStatusName(checkPid) == processName;
+        // The kernel truncates the status name, so do the same or long names would never match
+        const std::string name = processName.substr(0, STATUS_NAME_MAX);
+        return getProcessId(processName, [&](pid_t checkPid) {
+            return getStatusName(checkPid) == name;
         });
     }
 
-    pid_t getProcessIdByCmdlineEndsWith(const std::string& processName)
+    pid_t getProcessIdByCmdlineEndsWith(const std::string& cmdline)
     {
-        return getProcessID(processName, [&](const int checkPid) {
-            return getCmdline(checkPid).ends_with(processName);
-        });
+        return getProcessIdByCmdline(cmdline, [&](const std::string& check) { return check.ends_with(cmdline); });
     }
 
-    pid_t getProcessIdByCmdlineContains(const std::string& processName)
+    pid_t getProcessIdByCmdlineContains(const std::string& cmdline)
     {
-        return getProcessID(processName, [&](const int checkPid) {
-            std::string cmdline = getCmdline(checkPid);
-            if (cmdline.contains("Crab")) {
-                logInfo(std::format("Checking {} for {}\n{}\n",
-                                    checkPid, processName,
-                                    cmdline, cmdline.contains(processName) ? "true" : "false"));
-            }
-            return getCmdline(checkPid).contains(processName);
-        });
+        return getProcessIdByCmdline(cmdline, [&](const std::string& check) { return check.contains(cmdline); });
     }
 
     pid_t waitForProcess(std::function<pid_t()> getter, u_int timeout, u_int interval)
@@ -166,6 +177,12 @@ namespace fatigue::proc {
 
     // Maps
 
+    /** Get the file name from a Linux or Windows path */
+    static std::string baseName(const std::string& path)
+    {
+        return path.substr(path.find_last_of("/\\") + 1);
+    }
+
     std::vector<Map> getMaps(pid_t pid, std::function<bool(Map&)> filter)
     {
         std::vector<Map> maps{};
@@ -190,7 +207,12 @@ namespace fatigue::proc {
                 std::istringstream iss{line};
                 iss >> std::hex >> map.start >> dash >> map.end
                     >> map.perms >> map.offset >> map.dev
-                    >> std::dec >> map.inode >> map.name;
+                    >> std::dec >> map.inode >> std::ws;
+
+                // The rest of the line is the pathname, which may contain spaces
+                std::getline(iss, map.name);
+                const std::string deleted = " (deleted)";
+                if (map.name.ends_with(deleted)) map.name.erase(map.name.size() - deleted.size());
 
                 if (!filter || filter(map)) {
                     maps.push_back(map);
@@ -228,6 +250,11 @@ namespace fatigue::proc {
     {
         std::vector<Map> maps = getMaps(pid, name);
         if (maps.empty()) return Map{};
+
+        // Prefer the file name over the rest of the path, so that a folder that happens to match
+        // (e.g. "Game_Data/other.dll") isn't used instead of the actual file
+        for (auto& map : maps) if (baseName(map.name) == name) return map;
+        for (auto& map : maps) if (baseName(map.name).contains(name)) return map;
         return maps.front();
     }
 
@@ -238,22 +265,74 @@ namespace fatigue::proc {
         return maps.front();
     }
 
+    Map findMainMap(pid_t pid, const std::string& hint)
+    {
+        std::vector<Map> maps = getValidMaps(pid);
+
+        // Names to try. For Windows processes argv[0] is a Windows path, and /proc/[pid]/exe is Wine,
+        // so exe is only used as a last resort
+        const std::string statusName = getStatusName(pid);
+        const std::string cmdline = readCmdline(pid);
+        const std::string arg0 = cmdline.substr(0, cmdline.find('\0'));
+
+        for (const std::string& path : {statusName, arg0, hint}) {
+            const std::string name = string::toLower(baseName(path));
+            if (name.empty()) continue;
+            for (auto& map : maps) {
+                if (map.isFile() && string::toLower(baseName(map.name)) == name) return map;
+            }
+        }
+
+        // The status name may be truncated
+        if (statusName.size() == STATUS_NAME_MAX) {
+            for (auto& map : maps) {
+                if (map.isFile() && baseName(map.name).starts_with(statusName)) return map;
+            }
+        }
+
+        std::error_code error;
+        const std::string exe = std::filesystem::read_symlink(std::format("/proc/{}/exe", pid), error);
+        for (auto& map : maps) {
+            if (!exe.empty() && map.name == exe) return map;
+        }
+
+        return Map{};
+    }
+
     // Attach and detach
+
+    /** Yama can forbid attaching to anything but child processes, even for the same user */
+    static bool isPtraceRestricted()
+    {
+        int scope = 0;
+        std::ifstream("/proc/sys/kernel/yama/ptrace_scope") >> scope;
+        return scope > 0;
+    }
 
     bool attach(pid_t pid)
     {
-        if (pid <= 0) return -1;
+        if (pid <= 0) return false;
 
         // attach to the process, this will initiate a stop
         if(ptrace(PTRACE_ATTACH, pid, 0, 0) != 0) {
-            logError(std::format("Failed to attach to process {}", pid));
+            const int error = errno;
+            logError(std::format(
+                "Failed to attach to process {}: {}{}", pid, strerror(error),
+                error == EPERM && geteuid() != 0 && isPtraceRestricted()
+                    ? "\nkernel.yama.ptrace_scope restricts attaching; run as root or give this executable CAP_SYS_PTRACE"
+                    : ""
+            ));
             return false;
         }
 
         // wait for the process to stop
         int status = 0;
         do {
-            waitpid(pid, &status, 0);
+            if (waitpid(pid, &status, 0) < 0) {
+                if (errno == EINTR) continue;
+                logError(std::format("Failed to wait for process {}: {}", pid, strerror(errno)));
+                return false;
+            }
 
             if (WIFEXITED(status) || WIFSIGNALED(status)) {
                 logError(std::format("Process {} exited while waiting for stop", pid));
@@ -266,7 +345,7 @@ namespace fatigue::proc {
 
     bool detach(pid_t pid)
     {
-        if (pid <= 0) return -1;
+        if (pid <= 0) return false;
 
         // detach from the process, this will resume the process
         return ptrace(PTRACE_DETACH, pid, 0, 0) == 0;

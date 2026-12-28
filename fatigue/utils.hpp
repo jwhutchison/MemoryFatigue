@@ -120,7 +120,7 @@ namespace fatigue {
         std::string toHex(const void* data, const std::size_t length);
         /** Convert a chunk of data to its hexadecimal representation, autosize */
         template <typename T>
-        std::string toHex(const T &data) { return toHex(data, sizeof(T)); }
+        std::string toHex(const T &data) { return toHex(&data, sizeof(T)); }
 
         /** Convert a hexadecimal string to a vector of data */
         std::vector<uint8_t> parse(std::string_view hex);

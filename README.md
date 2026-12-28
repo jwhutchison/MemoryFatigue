@@ -29,9 +29,10 @@ When invoking the command you can specify the following:
 - Address & Pattern
   - `--section` - Memory section to use, usually '.text' or '.data' (defaults to '.text')
                   Note: 'map' or 'header' can be used here _for read only_ to read the process headers
-  - `--address` - Use this exact address in the section for operations (overrides pattern)
+  - `--address` - Use this exact address, relative to the start of the section (cannot be combined with pattern).
+                  Decimal or hex (`0x73cece`)
   - `--pattern` - Search for a given memory pattern in the section (see examples)
-  - `--offset` - Offset in bytes from the pattern to apply a patch (only applies with pattern)
+  - `--offset` - Offset in bytes from the pattern to read or patch, can be negative (only applies with pattern)
 - Actions (may choose one)
   - `--read` - Read and display this many bytes
   - `--patch` - Write the specified hex bytes (see warning)
@@ -60,7 +61,7 @@ Get process by pid 523340, print basic information and exit:
 
 Find a process by cmdline portion, find a pattern and show patch information, but do not apply it (dry run):
 
-```fatigue -c "games\\sekiro.exe" --pattern "C6 86 ?? ??0" --offset 6 --patch "00" -d```
+```fatigue -c "games\\sekiro.exe" --pattern "C6 86 ?? ??" --offset 6 --patch "00" -d```
 
 Find a process by status name, search for a pattern, show information and exit:
 
@@ -72,7 +73,7 @@ Find a process by status name, search for a pattern, read 32 bytes from the addr
 
 Find a process, read 15 bytes from a static address (using hex):
 
-```fatigue -s "sekiro.exe" --address $(( 0x73cece )) --read 16```
+```fatigue -s "sekiro.exe" --address 0x73cece --read 15```
 
 Read the process headers directly from the map:
 
@@ -107,6 +108,17 @@ Basic library use:
 ## Building
 
 See `CMakeLists.txt` and `demo.cpp` for a good example.
+
+## Testing
+
+```
+cmake -S . -B build -DFATIGUE_SANITIZE=ON
+cmake --build build -j
+ctest --test-dir build -j --output-on-failure
+```
+
+Tests only touch small dummy processes that they start themselves; Wine is not needed. `-DFATIGUE_SANITIZE=ON`
+adds AddressSanitizer and UndefinedBehaviorSanitizer. The CLI tests need Python 3.
 
 ## TODO
 

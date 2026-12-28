@@ -1,4 +1,7 @@
+#include <algorithm>
+#include <filesystem>
 #include <format>
+#include <stdexcept>
 #include <string>
 #include <tclap/CmdLine.h>
 #include "fatigue.hpp"
@@ -6,6 +9,17 @@
 using namespace fatigue;
 
 // Define and parse command line arguments
+
+/** Parse a decimal or hex (0x) number, throws if there is anything else in the string */
+long long parseNumber(const std::string& str)
+{
+    std::string digits = str.starts_with('-') ? str.substr(1) : str;
+    bool isHex = digits.starts_with("0x") || digits.starts_with("0X");
+    size_t end = 0;
+    long long number = std::stoll(str, &end, isHex ? 16 : 10);
+    if (end != str.size()) throw std::invalid_argument("not a number");
+    return number;
+}
 
 struct options {
     int pid = -1;
@@ -17,7 +31,7 @@ struct options {
     std::string section;
     long long address = -1;
     std::string pattern;
-    size_t offset = 0;
+    int offset = 0;
     int read = -1;
     std::string patch;
 
@@ -42,9 +56,9 @@ options parseArgs(int argc, char* args[]) {
 
         // Location options
         TCLAP::ValueArg<std::string> sectionArg("", "section", "Section name to search for pattern (default '.text')", false, ".text", "string", cmd);
-        TCLAP::ValueArg<long long> addressArg("", "address", "Absolute address in section (skip pattern search)", false, -1, "int", cmd);
+        TCLAP::ValueArg<std::string> addressArg("", "address", "Address relative to the start of the section, decimal or 0x hex (skip pattern search)", false, "", "int", cmd);
         TCLAP::ValueArg<std::string> patternArg("", "pattern", "Pattern to search for in section", false, "", "string", cmd);
-        TCLAP::ValueArg<size_t> offsetArg("", "offset", "Offset from pattern to patch (default 0)", false, 0, "int", cmd);
+        TCLAP::ValueArg<std::string> offsetArg("", "offset", "Offset from pattern to patch, decimal or 0x hex (default 0)", false, "0", "int", cmd);
 
         // Actions
         TCLAP::ValueArg<int> readArg("", "read", "Read and display a number of bytes at offset", false, -1, "int", cmd);
@@ -91,11 +105,31 @@ options parseArgs(int argc, char* args[]) {
 
         // Locate and Action opts
         opts.section = string::toLower(sectionArg.getValue());
-        opts.address = addressArg.getValue();
         opts.pattern = patternArg.getValue();
-        opts.offset = offsetArg.getValue();
         opts.patch = patchArg.getValue();
         opts.read = readArg.getValue();
+
+        try {
+            if (addressArg.isSet()) opts.address = parseNumber(addressArg.getValue());
+            if (addressArg.isSet() && opts.address < 0) throw std::out_of_range("negative");
+        } catch (const std::logic_error &e) {
+            TCLAP::ArgException err("Address must be a positive number (decimal or 0x hex)", "address");
+            out.failure(cmd, err);
+        }
+
+        try {
+            long long offset = parseNumber(offsetArg.getValue());
+            if (offset != static_cast<int>(offset)) throw std::out_of_range("too large");
+            opts.offset = offset;
+        } catch (const std::logic_error &e) {
+            TCLAP::ArgException err("Offset must be a number (decimal or 0x hex)", "offset");
+            out.failure(cmd, err);
+        }
+
+        if (readArg.isSet() && opts.read <= 0) {
+            TCLAP::ArgException err("Read must be at least 1 byte", "read");
+            out.failure(cmd, err);
+        }
 
         // Only one of pattern or address can be specified
         if (!opts.pattern.empty() && opts.address >= 0) {
@@ -163,16 +197,8 @@ void confirm()
     }
 }
 
-// Main entry point
-
-int main(int argc, char* args[])
+int run(options opts)
 {
-    /****************************************************
-     * Parse and validate command line arguments
-     ****************************************************/
-
-    options opts = parseArgs(argc, args);
-
     // Set up logging
     log::setLogFormat(log::LogFormat::NoLabel);
     log::setLogLevel(opts.verbose ? log::LogLevel::Info : log::LogLevel::Warning);
@@ -228,6 +254,11 @@ int main(int argc, char* args[])
         return 1;
     }
 
+    if (!std::filesystem::exists(std::format("/proc/{}", pid))) {
+        logError(std::format("Process {} does not exist", pid));
+        return 1;
+    }
+
     logInfo(std::format("Process ID:  {}", pid));
     logInfo(std::format("Status Name: {}", proc::getStatusName(pid)));
     logInfo(std::format("Cmdline:     {}\n", proc::getCmdline(pid)));
@@ -247,7 +278,7 @@ int main(int argc, char* args[])
             if (
                 opts.showMaps == "all"
                 || (opts.showMaps == "file" && map.isFile())
-                || map.name.contains(opts.showMaps)
+                || string::toLower(map.name).contains(opts.showMaps)
             ) {
                 std::cout
                     << Color::Dim << std::format("{:#x}", map.start) << Color::Reset << "-"
@@ -284,10 +315,7 @@ int main(int argc, char* args[])
     proc::wait(opts.delay);
 
     // Attach to process
-    if(!proc::attach(pid)) {
-        logError(std::format("Failed to attach to process {}", pid));
-        return 1;
-    }
+    if(!proc::attach(pid)) return 1; // attach logs the reason
 
     logInfo(std::format("Found and attached to {} ({})", processName, pid));
 
@@ -296,7 +324,7 @@ int main(int argc, char* args[])
      ****************************************************/
 
     proc::Map map = opts.map.empty()
-        ? proc::findMapEndsWith(pid, processName)
+        ? proc::findMainMap(pid, processName)
         : proc::findMap(pid, opts.map);
 
     if (!map.isValid()) {
@@ -383,14 +411,19 @@ int main(int argc, char* args[])
     if (opts.read >= 0) {
         // if read, read and display the bytes
         std::vector<uint8_t> data(opts.read);
-        if (patch.region().read(patch.address(), data.data(), data.size())) {
+        // Reads use the patch address, so that offset applies to a pattern here too
+        uintptr_t readAddress = patch.patchAddress();
+        ssize_t bytesRead = patch.region().read(readAddress, data.data(), data.size());
+        if (bytesRead > 0) {
+            data.resize(bytesRead);
             logInfo(std::format(
                 "Read {} bytes in region {}\n{}",
                 data.size(), patch.region().toString(),
-                hex::dump(data.data(), data.size(), patch.address())
+                hex::dump(data.data(), data.size(), readAddress)
             ));
-        } else {
-            logError(std::format("Failed to read {} bytes at {:#x} in {}", opts.read, patch.address(), patch.region().toString()));
+        }
+        if (bytesRead != opts.read) {
+            logError(std::format("Only {} of {} bytes at {:#x} are readable in {}", std::max<ssize_t>(bytesRead, 0), opts.read, readAddress, patch.region().toString()));
             return 1;
         }
 
@@ -425,4 +458,19 @@ int main(int argc, char* args[])
     }
 
     return 0;
+}
+
+// Main entry point
+
+int main(int argc, char* args[])
+{
+    options opts = parseArgs(argc, args);
+
+    try {
+        // If still attached when we exit, for any reason, the kernel will detach and resume the process
+        return run(opts);
+    } catch (const std::exception &e) {
+        logError(e.what());
+        return 1;
+    }
 }
