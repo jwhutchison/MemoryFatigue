@@ -5,9 +5,36 @@ read or modified via `/proc/pid`, but primarily was developed to make memory pat
 running in Linux easier and more consistent. Native (64-bit Elf) processes are supported too, including looking up
 functions and variables by name.
 
-IMPORTANT: This software can be used to read and write memory of active processes. This could be dangerous.
-Authors and maintainers of this software are not responsible for any damage you may do to your system or software.
-SEE LICENSE
+## Disclaimer
+
+> [!CAUTION]
+> This software reads and changes the memory of running programs, and can run extra code inside of them. That can crash
+> them, corrupt saves and other data, and **get your accounts banned**. Back up anything you care about, and use it at
+> your own risk.
+
+**Bans.** Don't use this with online games, or with anything that has anti-cheat software or a service that watches for
+changes, unless you have permission.
+
+- Hooks (`--hook`, or `hook` in a patch file) are the easiest to notice. They create executable memory in the program
+  and replace some of its code with a jump, and that is what anti-cheat software looks for
+- Patches change the program too, and even reading or scanning attaches to it, which can be detected
+- Undo doesn't hide anything. The change may have been noticed already, and the memory of a hook stays until the program
+  exits
+- Playing offline helps, but isn't a guarantee. Changed saves, scores or achievements can be noticed when you go online again
+- This software doesn't try to hide from any of this
+
+**Your responsibility.** You decide what to use this on, and have to make sure that you are allowed to. That includes the
+law where you live, and the terms of any game, program or service.
+
+**No warranty, no liability.** This software is provided "as is", without warranty of any kind. To the fullest extent the
+law allows, its authors, maintainers and contributors are not liable for any claim, damage or loss that comes from using
+it or being unable to use it. That includes lost data or saves, damaged software or hardware, and suspended or banned
+accounts, along with anything bought or earned on them. This also applies to patch files, including ones from other people.
+
+**Indemnity.** By using this software, you release its authors, maintainers and contributors from those claims. You also
+agree to indemnify them and hold them harmless against claims by others that come from how you use it.
+
+See [LICENSE](LICENSE) for the license, which also applies.
 
 ## Fatigue CLI
 

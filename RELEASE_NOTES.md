@@ -26,6 +26,8 @@ The README explains how to find a number in a game step by step.
 
 ## Good to know
 
+- **Using this with online games or anti-cheat software can get you banned**, and hooks are the easiest to notice. Please
+  read the [disclaimer](https://github.com/jwhutchison/MemoryFatigue#disclaimer) first
 - Tested with real 64-bit Windows games in Proton. 32-bit games have only been tested with dummy programs, and hooks don't
   work in those
 - A scan for every value of a type saves a file that can be as large as the memory of the game. Delete it when you are done

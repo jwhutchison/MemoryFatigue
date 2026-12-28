@@ -68,6 +68,9 @@ expect = 89 F8 05 44 33 22 11
 hook = 6B C7 64
 ```
 
+**This can get you banned.** Anti-cheat software looks for exactly this kind of change. Don't use hooks with online games or
+services, see the [disclaimer](../README.md#disclaimer).
+
 Memory is created for the code in `hook`, and everything in `expect` is replaced by a jump to it. After the last
 instruction it jumps back to what is after the replaced code. `hook` is already assembled, like all other bytes:
 
