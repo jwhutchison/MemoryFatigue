@@ -13,3 +13,4 @@
 #include "json.hpp"
 #include "value.hpp"
 #include "scan.hpp"
+#include "ScanResults.hpp"

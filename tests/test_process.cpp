@@ -1,3 +1,4 @@
+#include <random>
 #include <atomic>
 #include <csignal>
 #include <elf.h>
@@ -298,6 +299,95 @@ TEST(scan_finds_everything_exactly_once)
     waitpid(pid, nullptr, 0);
     munmap(memory, size);
 }
+
+/** Compare every kind of step with a simple implementation, on random memory */
+template <typename T>
+static void checkNarrowing(value::Type type, size_t align, unsigned seed)
+{
+    const size_t size = 6 * 1024 * 1024 + PAGE * 3; // more than one chunk
+    auto* memory = static_cast<uint8_t*>(mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    std::mt19937 random(seed);
+    // Some pages with many matches, and some with few
+    for (size_t i = 0; i < size; i++) memory[i] = i / PAGE % 3 == 0 ? random() % 3 : random();
+
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(60);
+        volatile uint8_t sum = 0;
+        for (size_t i = 0; i < size; i += PAGE) sum = sum + memory[i]; // shared pages have to be used by this process too
+        if (write(ready[1], "x", 1) != 1) _exit(1);
+        for (;;) pause();
+    }
+    char byte;
+    CHECK(read(ready[0], &byte, 1) == 1);
+    close(ready[0]);
+    close(ready[1]);
+
+    CHECK(proc::attach(pid));
+    const scan::Scanner scanner(pid, [&](const proc::Map& map) { return map.contains(uintptr_t(memory)); });
+    CHECK(proc::detach(pid));
+
+    auto load = [](const uint8_t* at) { T number; memcpy(&number, at, sizeof(T)); return number; };
+    std::vector<uint8_t> before(memory, memory + size);
+    std::vector<size_t> expected;
+    auto check = [&](const scan::ScanResults& results) {
+        CHECK(results.count() == expected.size());
+        const auto matches = results.matches(size);
+        bool ok = matches.size() == expected.size();
+        for (size_t i = 0; ok && i < matches.size(); i++) {
+            ok = matches[i].address == uintptr_t(memory) + expected[i] && memcmp(matches[i].value.data(), memory + expected[i], sizeof(T)) == 0;
+        }
+        CHECK(ok);
+    };
+
+    const std::string path = std::format("/tmp/fatigue-test-{}-{}", getpid(), pid);
+    scan::Query query = scan::Query::parse(value::typeName(type));
+    query.align = align;
+    {
+        auto results = scan::ScanResults::create(path, pid, query);
+        CHECK(results.scan(scanner, query) == (size - sizeof(T)) / align + 1);
+        for (size_t i = 0; i + sizeof(T) <= size; i += align) expected.push_back(i);
+        check(results);
+    }
+    for (const char* step : {"unchanged", "changed", "increased", "back", "decreased", "0..2", "unchanged"}) {
+        for (int i = 0; i < 200000; i++) memory[random() % size] = random() % 3;
+        auto results = scan::ScanResults::open(path); // like the CLI, it is a new process every time
+        const std::string name = step;
+        static std::vector<size_t> old;
+        static std::vector<uint8_t> oldMemory;
+        if (name == "back") {
+            results.back();
+            expected = old;
+            CHECK(results.count() == expected.size());
+            before = oldMemory;
+            continue;
+        }
+        old = expected;
+        oldMemory = before;
+        std::erase_if(expected, [&](size_t at) {
+            const T was = load(&before[at]), is = load(memory + at);
+            const bool same = memcmp(&before[at], memory + at, sizeof(T)) == 0;
+            return !(name == "changed" ? !same : name == "unchanged" ? same : name == "increased" ? is > was : name == "decreased" ? is < was : is >= 0 && is <= 2);
+        });
+        const uint64_t count = results.next(scanner, results.parseCondition(name));
+        CHECK(count == expected.size());
+        if (expected.empty()) { expected = old; continue; }
+        before.assign(memory, memory + size);
+        check(results);
+    }
+    unlink(path.c_str());
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+    munmap(memory, size);
+}
+
+TEST(narrowing_down_int8) { checkNarrowing<int8_t>(value::Type::Int8, 1, 1); }
+TEST(narrowing_down_int32) { checkNarrowing<int32_t>(value::Type::Int32, 4, 2); }
+TEST(narrowing_down_unaligned) { checkNarrowing<uint16_t>(value::Type::UInt16, 1, 3); }
+TEST(narrowing_down_float) { checkNarrowing<float>(value::Type::Float, 4, 4); }
+TEST(narrowing_down_far_apart) { checkNarrowing<double>(value::Type::Double, 64, 5); }
 
 TEST(attach_explains_that_something_else_is_attached)
 {

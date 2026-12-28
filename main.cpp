@@ -96,6 +96,10 @@ struct options {
     std::optional<value::Type> readAs;
     int count = 1;
     std::string scan;
+    std::string results;
+    std::string next;
+    bool back = false;
+    int within = 0; // 0 if not specified
     int limit = 100;
     int align = 0; // 0 for the default
     std::string expect;
@@ -149,8 +153,12 @@ options parseArgs(int argc, char* args[])
         TCLAP::ValueArg<int> readArg("", "read", "Read and display a number of bytes at offset", false, -1, "int", cmd);
         TCLAP::ValueArg<std::string> readAsArg("", "read-as", "Read and display values of a type: " + value::typeNames(), false, "", "type", cmd);
         TCLAP::ValueArg<int> countArg("", "count", "Number of values for read-as (default 1), or the most characters for text (default 256)", false, 1, "int", cmd);
-        TCLAP::ValueArg<std::string> scanArg("", "scan", "Search all writable memory for a hex pattern, type:value, or type:min..max", false, "", "string", cmd);
-        TCLAP::ValueArg<int> limitArg("", "limit", "Most results to show for scan (default 100)", false, 100, "int", cmd);
+        TCLAP::ValueArg<std::string> scanArg("", "scan", "Search all writable memory for a hex pattern, type:value, or type:min..max; or only a type of number for all of them, with --results", false, "", "string", cmd);
+        TCLAP::ValueArg<std::string> resultsArg("", "results", "File to save the results of a scan in, to narrow them down with --next", false, "", "file", cmd);
+        TCLAP::ValueArg<std::string> nextArg("", "next", "Only keep the results that are now: a value or min..max, changed, unchanged, increased, or decreased", false, "", "string", cmd);
+        TCLAP::SwitchArg backArg("", "back", "Go back to the results before the last --next", cmd);
+        TCLAP::ValueArg<std::string> withinArg("", "within", "Search for several values that are at most this many bytes apart, e.g. --scan int32:10,20,30 --within 64", false, "", "int", cmd);
+        TCLAP::ValueArg<int> limitArg("", "limit", "Most results to show for scan and next (default 100)", false, 100, "int", cmd);
         TCLAP::ValueArg<int> alignArg("", "align", "Only scan addresses that are a multiple of this (default is the size of numbers, or 1)", false, 0, "int", cmd);
         TCLAP::ValueArg<std::string> expectArg("", "expect", "Only patch if these bytes are there now (wildcards allowed)", false, "", "string", cmd);
         TCLAP::ValueArg<std::string> patchArg("", "patch", "Patch to apply at offset, as hex or type:value (e.g. int32:1337)", false, "", "string", cmd);
@@ -194,11 +202,45 @@ options parseArgs(int argc, char* args[])
             for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
                 &pidArg, &cmdlineArg, &statusNameArg, &mapArg, &showMapsArg, &showSectionsArg, &showSymbolsArg,
                 &sectionArg, &addressArg, &absoluteArg, &patternArg, &symbolArg, &followArg, &readAsArg, &countArg,
-                &scanArg, &limitArg, &alignArg, &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &applyArg, &noUndoArg
+                &scanArg, &limitArg, &alignArg, &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &applyArg, &noUndoArg,
+                &resultsArg, &nextArg, &backArg, &withinArg
             }) {
                 require(!arg->isSet(), std::format("Undo can't be used with {}", arg->getName()));
             }
             opts.verbose = opts.verbose || opts.interactive || opts.dryRun;
+            return opts;
+        }
+
+        opts.limit = limitArg.getValue();
+        require(opts.limit > 0 && opts.limit <= 1000000, "Limit must be at least 1, and at most 1000000");
+        try {
+            if (withinArg.isSet()) {
+                const long long within = parseNumber(withinArg.getValue());
+                if (within < 1 || within > (1 << 20)) throw std::out_of_range("range");
+                opts.within = within;
+            }
+        } catch (const std::logic_error&) {
+            require(false, "Within must be a number from 1 to 1048576 (decimal or 0x hex)");
+        }
+
+        // The process is in the results file
+        opts.results = resultsArg.getValue();
+        opts.next = nextArg.getValue();
+        opts.back = backArg.getValue();
+        require(!resultsArg.isSet() || !opts.results.empty(), "Results needs a file");
+        if (nextArg.isSet() || backArg.isSet()) {
+            require(nextArg.isSet() != backArg.isSet(), "Only one of next and back can be used");
+            require(resultsArg.isSet(), "Next and back need the results file of a scan");
+            require(!nextArg.isSet() || !opts.next.empty(), "Next needs a condition");
+            require(!backArg.isSet() || !withinArg.isSet(), "Back can't be used with within");
+            for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
+                &pidArg, &cmdlineArg, &statusNameArg, &mapArg, &showMapsArg, &showSectionsArg, &showSymbolsArg,
+                &sectionArg, &addressArg, &absoluteArg, &patternArg, &symbolArg, &followArg, &readAsArg, &countArg,
+                &scanArg, &alignArg, &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &applyArg
+            }) {
+                require(!arg->isSet(), std::format("Next and back can't be used with {}", arg->getName()));
+            }
+            opts.verbose = true;
             return opts;
         }
 
@@ -217,7 +259,7 @@ options parseArgs(int argc, char* args[])
             for (TCLAP::Arg* arg : std::initializer_list<TCLAP::Arg*>{
                 &showMapsArg, &showSectionsArg, &showSymbolsArg, &sectionArg, &addressArg, &absoluteArg, &patternArg,
                 &symbolArg, &followArg, &readAsArg, &countArg, &scanArg, &limitArg, &alignArg,
-                &matchArg, &offsetArg, &readArg, &expectArg, &patchArg
+                &matchArg, &offsetArg, &readArg, &expectArg, &patchArg, &resultsArg, &nextArg, &backArg, &withinArg
             }) {
                 require(!arg->isSet(), std::format("Apply can't be used with {}", arg->getName()));
             }
@@ -282,12 +324,10 @@ options parseArgs(int argc, char* args[])
         require(!countArg.isSet() || readAsArg.isSet(), "Count needs read-as");
 
         opts.scan = scanArg.getValue();
-        opts.limit = limitArg.getValue();
         opts.align = alignArg.getValue();
         require(!scanArg.isSet() || !opts.scan.empty(), "Scan needs something to search for");
-        require(scanArg.isSet() || (!limitArg.isSet() && !alignArg.isSet()), "Limit and align need scan");
+        require(scanArg.isSet() || (!limitArg.isSet() && !alignArg.isSet() && !resultsArg.isSet() && !withinArg.isSet()), "Limit, align, results and within need scan");
         require(!scanArg.isSet() || (!mapArg.isSet() && !sectionArg.isSet()), "Scan always searches everything, map and section can't be used");
-        require(opts.limit > 0 && opts.limit <= 1000000, "Limit must be at least 1, and at most 1000000");
         require(!alignArg.isSet() || (opts.align > 0 && opts.align <= 4096 && (opts.align & (opts.align - 1)) == 0), "Align must be a power of 2, up to 4096");
 
         try {
@@ -1044,28 +1084,31 @@ void runApply(options opts, json::Object& result)
     applyPatches(opts, patches, isElf, target.statusName, result);
 }
 
-void runScan(const options& opts, const Target& target, json::Object& result)
+/** A comma separated list, like "int32:1,2,3" or "int32:1,float:0.5". The type can be left out if it is the same as before */
+std::vector<scan::Query> parseGroup(const std::string& text, const std::string& firstType)
 {
-    result.add("action", "scan");
-
-    scan::Query query;
-    try {
-        query = scan::Query::parse(opts.scan);
-    } catch (const std::invalid_argument& e) {
-        throw CliError(ExitCode::Usage, std::format("Scan: {}", e.what()));
+    std::vector<scan::Query> queries;
+    std::string type = firstType;
+    for (size_t start = 0; start <= text.size();) {
+        const size_t comma = std::min(text.find(',', start), text.size());
+        std::string item = string::trim(text.substr(start, comma - start));
+        const size_t colon = item.find(':');
+        if (colon != std::string::npos) type = item.substr(0, colon);
+        else if (!type.empty()) item = type + ":" + item;
+        queries.push_back(scan::Query::parse(item));
+        if (queries.back().any) throw std::invalid_argument("a group needs values");
+        start = comma + 1;
     }
-    if (opts.align > 0) query.align = opts.align;
+    if (queries.size() < 2) throw std::invalid_argument("a group needs at least 2 values, like int32:1,2");
+    return queries;
+}
 
-    // Only attach to open everything, so that the process doesn't freeze during the scan
-    attachToTarget(opts, target);
-    const scan::Scanner scanner(target.pid);
-    const Modules modules(target.pid);
-    proc::detach(target.pid);
-
-    const scan::Result found = scanner.scan(query, opts.limit);
-
+/** Show the matches of a scan. Values are only known if the results were saved */
+void showMatches(const options& opts, const std::vector<scan::ScanResults::Match>& found, std::optional<value::Type> type,
+                 const std::vector<proc::Map>& maps, const Modules& modules, json::Object& result)
+{
     json::Array matches;
-    for (const uintptr_t address : found.addresses) {
+    for (const auto& [address, bytes] : found) {
         std::string description;
         json::Object match;
         match.add("address", toHexAddress(address));
@@ -1073,17 +1116,137 @@ void runScan(const options& opts, const Target& target, json::Object& result)
             description = std::format("{}+{:#x}", module->name, address - module->start);
             match.add("module", module->name).add("offset", toHexAddress(address - module->start));
         } else {
-            for (auto& map : scanner.maps()) if (map.contains(address)) description = map.name;
+            for (auto& map : maps) if (map.contains(address)) description = map.name;
             if (!description.empty()) match.add("map", description);
         }
+        std::string text;
+        if (!bytes.empty()) {
+            text = type ? value::toText(*type, bytes) : hex::toHex(bytes.data(), bytes.size());
+            match.add("value", text);
+        }
         matches.add(match);
-        if (!opts.json) std::cout << std::format("{:#x} {}", address, description) << std::endl;
+        if (!opts.json) std::cout << std::format("{:#x}{}{}", address, text.empty() ? "" : " = " + text, description.empty() ? "" : " " + description) << std::endl;
+    }
+    result.add("matches", matches);
+}
+
+void showResults(const options& opts, const scan::ScanResults& results, const scan::Scanner& scanner, const Modules& modules, json::Object& result)
+{
+    result.add("step", int64_t(results.steps())).add("matchCount", int64_t(results.count()));
+    showMatches(opts, results.matches(opts.limit), results.type(), scanner.maps(), modules, result);
+    logInfo(std::format("Step {}: {} match(es)", results.steps(), results.count()));
+    if (results.count() > static_cast<uint64_t>(opts.limit)) logInfo(std::format("Showing the first {}, use --limit for more", opts.limit));
+}
+
+void runScan(const options& opts, const Target& target, json::Object& result)
+{
+    result.add("action", "scan");
+
+    scan::Query query;
+    std::vector<scan::Query> group;
+    try {
+        if (opts.within > 0) group = parseGroup(opts.scan, "");
+        else query = scan::Query::parse(opts.scan);
+    } catch (const std::invalid_argument& e) {
+        throw CliError(ExitCode::Usage, std::format("Scan: {}", e.what()));
+    }
+    if (query.any && opts.results.empty()) throw CliError(ExitCode::Usage, "Scan: every value matches, use --results to compare them later");
+    if (opts.align > 0) query.align = opts.align;
+    for (auto& one : group) if (opts.align > 0) one.align = opts.align;
+    if (!group.empty()) {
+        query = group.front();
+        for (auto& one : group) {
+            if (!opts.results.empty() && (one.type != query.type || one.size() != query.size()))
+                throw CliError(ExitCode::Usage, "Scan: the values of a group need the same type and length to save them");
+        }
     }
 
-    logInfo(std::format("Found {} time(s) in {} MB of writable memory", found.count, found.scanned / 1000000));
+    // Only attach to open everything, so that the process doesn't freeze during the scan
+    attachToTarget(opts, target);
+    const scan::Scanner scanner(target.pid);
+    const Modules modules(target.pid);
+    std::optional<scan::ScanResults> results;
+    if (!opts.results.empty()) results.emplace(scan::ScanResults::create(opts.results, target.pid, query));
+    proc::detach(target.pid);
+
+    std::vector<uintptr_t> addresses;
+    if (!group.empty()) addresses = scan::scanGroup(scanner, group, opts.within);
+
+    if (results) {
+        const uint64_t count = results->scan(scanner, query, group.empty() ? nullptr : &addresses);
+        if (count == 0) {
+            result.add("matchCount", int64_t(0));
+            throw CliError(ExitCode::NotFound, "Not found in writable memory, nothing was saved");
+        }
+        result.add("results", opts.results);
+        return showResults(opts, *results, scanner, modules, result);
+    }
+
+    scan::Result found;
+    if (group.empty()) {
+        found = scanner.scan(query, opts.limit);
+        logInfo(std::format("Found {} time(s) in {} MB of writable memory", found.count, found.scanned / 1000000));
+        result.add("scannedBytes", int64_t(found.scanned));
+    } else {
+        found.count = addresses.size();
+        addresses.resize(std::min<size_t>(addresses.size(), opts.limit));
+        found.addresses = addresses;
+        logInfo(std::format("Found {} value(s) that are part of a group", found.count));
+    }
+    std::vector<scan::ScanResults::Match> matches;
+    for (const uintptr_t address : found.addresses) matches.push_back({address, {}});
+    result.add("matchCount", int64_t(found.count));
+    showMatches(opts, matches, query.type, scanner.maps(), modules, result);
     if (found.count > found.addresses.size()) logInfo(std::format("Showing the first {}, use --limit for more", found.addresses.size()));
-    result.add("matchCount", int64_t(found.count)).add("matches", matches).add("scannedBytes", int64_t(found.scanned));
     if (found.count == 0) throw CliError(ExitCode::NotFound, "Not found in writable memory");
+}
+
+/** Narrow down the results of a scan, or go back */
+void runNext(const options& opts, json::Object& result)
+{
+    result.add("action", opts.back ? "back" : "next");
+
+    scan::ScanResults results = scan::ScanResults::open(opts.results);
+    const pid_t pid = results.pid();
+    auto checkProcess = [&] {
+        if (!results.isProcessRunning()) throw CliError(ExitCode::ProcessNotFound, std::format("The scanned process ({}) is gone, start again with --scan", pid));
+    };
+
+    scan::Condition condition;
+    std::vector<scan::Query> group;
+    try {
+        if (opts.within > 0) group = parseGroup(opts.next, results.type() ? std::string(value::typeName(*results.type())) : "");
+        else if (!opts.back) condition = results.parseCondition(opts.next);
+        for (auto& query : group) {
+            if (query.type != results.type() || query.size() != results.size()) throw std::invalid_argument("must have the same type and length as the first scan");
+            query.align = results.align();
+        }
+    } catch (const std::invalid_argument& e) {
+        throw CliError(ExitCode::Usage, std::format("Next: {}", e.what()));
+    }
+
+    checkProcess();
+    attach(pid);
+    checkProcess(); // it could have been replaced between checking and attaching
+    const scan::Scanner scanner(pid);
+    const Modules modules(pid);
+    proc::detach(pid);
+
+    result.add("results", opts.results);
+    if (opts.back) {
+        if (results.steps() < 2) throw CliError(ExitCode::Error, "This is the first scan, there is nothing to go back to");
+        results.back();
+    } else {
+        if (!group.empty()) {
+            condition.kind = scan::Condition::Kind::Addresses;
+            condition.addresses = scan::scanGroup(scanner, group, opts.within);
+        }
+        if (results.next(scanner, condition) == 0) {
+            result.add("step", int64_t(results.steps())).add("matchCount", int64_t(0));
+            throw CliError(ExitCode::NotFound, std::format("Nothing is left, so this step was not saved. There are still {} match(es) from step {}", results.count(), results.steps()));
+        }
+    }
+    showResults(opts, results, scanner, modules, result);
 }
 
 void run(const options& opts, json::Object& result)
@@ -1093,6 +1256,7 @@ void run(const options& opts, json::Object& result)
 
     if (!opts.undo.empty()) return runUndo(opts, result);
     if (!opts.apply.empty()) return runApply(opts, result);
+    if (!opts.next.empty() || opts.back) return runNext(opts, result);
 
     const Target target = findProcess(opts, result);
 
@@ -1162,6 +1326,9 @@ int main(int argc, char* args[])
         error = e.what();
     } catch (const std::out_of_range &e) {
         code = ExitCode::Memory;
+        error = e.what();
+    } catch (const scan::FileError &e) {
+        code = ExitCode::Error;
         error = e.what();
     } catch (const std::runtime_error &e) {
         code = ExitCode::Memory;

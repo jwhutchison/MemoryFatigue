@@ -24,6 +24,12 @@ namespace fatigue::value {
         return std::nullopt;
     }
 
+    std::string_view typeName(Type type)
+    {
+        for (auto& [name, other] : TYPES) if (other == type) return name;
+        return "";
+    }
+
     std::string typeNames()
     {
         std::string out;

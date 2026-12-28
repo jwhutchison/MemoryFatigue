@@ -47,6 +47,7 @@ When invoking the command you can specify the following:
                   characters of text
   - `--patch` - Write the specified hex bytes or [value](#values) (see warning)
   - `--scan` - Search all writable memory for hex bytes, a [value](#values), or a range (see below)
+  - `--next` - Narrow down the results of a scan that was saved with `--results`, or go back a step with `--back`
   - `--expect` - With `--patch`, only write if these bytes are there now (wildcards allowed)
   - `--apply` - Apply all of the patches in a [patch file](docs/patch-files.md), or none if any of them doesn't fit.
                 The process options are optional with it, and override the ones in the file
@@ -163,6 +164,40 @@ shows the offsets as hex, and the first one at the bottom:
 - The first 100 results are shown, use `--limit` for more. Results in a file are shown like `game.exe+0x3C5A8`, and
   usually stay the same until the game is updated. Use `--absolute` for the others
 
+### Finding a number in a game
+
+One scan usually finds thousands of places. To find the right one, save the results, change the number in the game, and
+keep only the places that changed in the same way:
+
+```fatigue -s game.exe --scan int32:2307 --results gold```
+
+```fatigue --next 2462 --results gold```
+
+Repeat `--next` until only a few are left. It can be:
+
+- A value or a range, like `2462` or `2400..2500`
+- `changed` or `unchanged` since the last step
+- `increased` or `decreased` since the last step
+
+If you can't see the number, like for a health bar, scan for only a type to save all of the memory, and then use
+`decreased`, `unchanged`, and so on. The file can be as large as the memory that the game uses:
+
+```fatigue -s game.exe --scan float --results health```
+
+Things to know:
+
+- Many games count up to a new number on the screen, but have the final one in memory right away. Wait until it stops
+- If nothing is left after a step, it isn't saved, so you can try again. If a step was wrong, `--back` undoes it
+- Often there are a few copies of a number, and only one of them matters
+- Results only work until the game is closed. Delete the file when you are done. It contains memory of the game, so only
+  you can read it, and it isn't overwritten by another scan
+
+If you can see several numbers that belong together, like different resources, try searching for all of them at once.
+They are often next to each other in memory, and then one scan can be enough. `--within` is the most bytes between the
+first and the last one, and they can be in any order:
+
+```fatigue -s game.exe --scan int32:2462,14124,19726,16135 --within 64```
+
 ### Elf sections and symbols
 
 These are read from the file on disk, because they usually aren't in memory. The file is compared with the process
@@ -184,7 +219,8 @@ it is false there is an `error` with a `code` and `message`, along with anything
 Addresses are hex strings: `address` is absolute, `offset` and `matches` are relative to the start of `region`. At most
 100 matches or symbols are listed (or `--limit` for scans), but `matchCount` or `symbolCount` is the real number. `values`
 are numbers or strings; use a 64-bit type for numbers when parsing it. For scans, `matches` are objects with an absolute
-`address`, and a `module` and `offset` if it is in a file.
+`address`, and a `module` and `offset` if it is in a file. If the results are saved, they also have the `value` as a
+string, and `step` is the number of steps in the file.
 
 ```json
 {"process":{"pid":523340,"name":"sekiro.exe","cmdline":"..."},"action":"read","region":{"name":".text","start":"0x140001000","end":"0x142a00000"},"offset":"0x100","address":"0x140001100","size":2,"bytes":"A0A1","ok":true}
@@ -248,6 +284,7 @@ adds AddressSanitizer and UndefinedBehaviorSanitizer. The CLI tests need Python 
 ## TODO
 
 - Tools for other games (?)
+- Finding pointers to an address, so that it can be found again after a restart
 
 ## Credits
 

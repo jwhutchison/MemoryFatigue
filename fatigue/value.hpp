@@ -20,6 +20,7 @@ namespace fatigue::value {
 
     /** Get a type by name, e.g. "int32" */
     std::optional<Type> parseType(std::string_view name);
+    std::string_view typeName(Type type);
     /** Names of all types, separated by commas */
     std::string typeNames();
 
