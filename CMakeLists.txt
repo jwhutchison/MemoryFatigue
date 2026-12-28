@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 
 project(
     MemoryFatigue
-    VERSION 1.4.1
+    VERSION 2.0.0
     LANGUAGES CXX)
 
 option(FATIGUE_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
