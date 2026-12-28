@@ -3,6 +3,7 @@
 import json
 import os
 import platform
+import shlex
 import shutil
 import signal
 import stat
@@ -749,6 +750,97 @@ class Narrow(CliTest):
         self.json("--next", "1", code=USAGE)
         self.json("-p", self.process.pid, "--scan", "int32", code=USAGE)
         self.json("-p", self.process.pid, "--results", self.file, code=USAGE)
+
+
+class Pointers(CliTest):
+    def setUp(self):
+        super().setUp()
+        self.file = os.path.join(self.dir, "pointers")
+
+    def find(self, process, *args, **options):
+        address = self.json("-p", process.pid, "--symbol", "chain", "--follow", "0x10,0x20")["address"]
+        return address, self.json("-p", process.pid, "--find-pointers", "--absolute", address, "--limit", 100000, *args, **options)
+
+    def lines(self, path):
+        with open(path) as file:
+            return file.read().splitlines()[1:]
+
+    def test_restart(self):
+        for target in (TARGET, TARGET_NOPIE):
+            with self.subTest(target=target):
+                process = self.start(target)
+                start = int(self.json("-p", process.pid, "--symbol", "chain")["address"], 16)
+                base = int(self.json("-p", process.pid, "--section", "loaded", "--address", 0)["address"], 16)
+                address, found = self.find(process, "--results", self.file)
+                chain = {"module": os.path.basename(target), "offset": hex(start - base), "follow": [16, 32], "address": address}
+                self.assertIn(chain, found["chains"])
+                self.assertEqual(len(self.lines(self.file)), found["chainCount"])
+                self.assertEqual(os.stat(self.file).st_mode & 0o777, 0o600)
+
+                # Every address is different now
+                process = self.start(target)
+                by_value = self.json("-p", process.pid, "--check-pointers", self.file, "--expect", "int32:0x5CA1AB1E", "--results", self.file + "2")
+                text = f"{chain['module']}+{chain['offset']} 0x10,0x20"
+                self.assertIn(text, self.lines(self.file + "2"))
+                self.assertEqual(by_value["checkedCount"], found["chainCount"])
+                address = next(one["address"] for one in by_value["chains"] if one["offset"] == chain["offset"] and one["follow"] == [16, 32])
+                by_address = self.json("-p", process.pid, "--check-pointers", self.file + "2", "--absolute", address)
+                self.assertIn({**chain, "address": address}, by_address["chains"])
+                self.json("-p", process.pid, "--check-pointers", self.file, "--expect", "int32:0x5CA1AB00..0x5CA1ABFF")
+                self.json("-p", process.pid, "--check-pointers", self.file, "--expect", "int32:12345", "--results", self.file + "3", code=NOT_FOUND)
+                self.assertFalse(os.path.exists(self.file + "3"))
+
+                args = ("-p", process.pid, "--map", chain["module"], "--section", "loaded", "--address", chain["offset"], "--follow", "0x10,0x20")
+                self.assertEqual(self.json(*args, "--read-as", "int32")["values"], [0x5CA1AB1E])
+                os.remove(self.file)
+                os.remove(self.file + "2")
+
+    def test_printed_command_works(self):
+        process = self.start(TARGET)
+        address, _ = self.find(process)
+        output = self.fatigue("-p", process.pid, "--find-pointers", "--absolute", address)
+        command = output.split("To use the first one: fatigue ")[1].splitlines()[0]
+        args = shlex.split(command)[2:]  # without the name, other tests have processes with the same one
+        self.assertEqual(self.json("-p", process.pid, *args, "--read-as", "int32")["values"], [0x5CA1AB1E])
+
+    def test_options(self):
+        process = self.start(TARGET)
+        _, found = self.find(process, "--depth", 2, "--max-offset", 32)
+        self.assertTrue(all(len(one["follow"]) <= 2 and max(one["follow"]) <= 32 for one in found["chains"]))
+        self.assertIn([16, 32], [one["follow"] for one in found["chains"]])
+        address, _ = self.find(process, "--depth", 1, "--max-offset", 0, code=NOT_FOUND)
+        self.json("-p", process.pid, "--find-pointers", code=USAGE)
+        self.json("-p", process.pid, "--find-pointers", "--absolute", address, "--expect", "00", code=USAGE)
+        self.json("-p", process.pid, "--find-pointers", "--absolute", address, "--depth", 11, code=USAGE)
+        self.json("-p", process.pid, "--find-pointers", "--absolute", address, "--max-offset", -1, code=USAGE)
+        self.json("-p", process.pid, "--find-pointers", "--absolute", address, "--read", 1, code=USAGE)
+        self.json("-p", process.pid, "--absolute", address, "--depth", 2, code=USAGE)
+        self.json("-p", process.pid, "--find-pointers", "--absolute", "0x10", code=MEMORY)
+        static = self.json("-p", process.pid, "--symbol", "chain")["address"]
+        self.assertIn("--address", self.json("-p", process.pid, "--find-pointers", "--absolute", static, code=ERROR)["error"]["message"])
+
+    def test_files(self):
+        process = self.start(TARGET)
+        self.find(process, "--results", self.file)
+        before = self.lines(self.file)
+        self.find(process, "--results", self.file, code=ERROR)  # it exists
+        self.assertEqual(self.lines(self.file), before)
+        check = ("-p", process.pid, "--check-pointers", self.file)
+        self.json(*check, code=USAGE)
+        self.json(*check, "--expect", "int32", code=USAGE)
+        self.json(*check, "--expect", "nope", code=USAGE)
+        self.json(*check, "--expect", "00", "--patch", "00", code=USAGE)
+        header = "# fatigue pointers 1, pointer size 8\n"
+        for bad in ("", "hello", header + "x", header + "a+0x1", header + "a+1 0x1", header + "a+0x1z 1", header + "a+0x1 1,",
+                    header + "+0x1 1", header.replace("8", "4") + "a+0x1 1"):
+            with self.subTest(bad=bad):
+                with open(self.file, "w") as file:
+                    file.write(bad)
+                self.json(*check, "--expect", "00", code=ERROR)
+        with open(self.file, "w") as file:
+            file.write(header + "missing.dll+0x10 0x0\ntarget+0xffffffffffffffff 0x0\n")
+        self.json(*check, "--expect", "00", code=NOT_FOUND)
+        self.json("-p", process.pid, "--check-pointers", self.file + "nope", "--expect", "00", code=ERROR)
 
 
 class Errors(CliTest):

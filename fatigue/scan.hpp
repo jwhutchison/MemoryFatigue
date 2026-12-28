@@ -25,6 +25,9 @@ namespace fatigue::scan {
         /** Only look at addresses that are a multiple of this */
         size_t align{1};
 
+        /** Whether data, that has the right size, is what to look for */
+        bool matches(const std::vector<uint8_t>& data) const;
+
         size_t size() const { return type ? value::sizeOf(*type) : pattern.bytes.size(); }
 
         /**
