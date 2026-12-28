@@ -34,6 +34,8 @@ namespace fatigue {
 
         /** Not used internally, but can be used to debug multiple matches */
         std::vector<uintptr_t> m_matches{};
+        /** Index of the match in use */
+        size_t m_selected{0};
         std::string dumpPatternAt(long address, Color highlight = Color::Reset) const;
 
     public:
@@ -111,6 +113,13 @@ namespace fatigue {
          * or if multiple matches are found (first match is used, but this might be a mistake)
          */
         void find();
+
+        /**
+         * @brief Use another match instead of the first one
+         * @param index Index in matches()
+         * @return true if the patch is valid at that match
+         */
+        bool select(size_t index);
 
         /**
          * @brief Make a copy of the matched data at the address and the original data at the patch address

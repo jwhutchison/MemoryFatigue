@@ -13,6 +13,10 @@
 
 namespace fatigue {
     namespace color {
+        /** @brief Turn colors off at runtime, e.g. if the output is not a terminal */
+        inline bool s_enabled = true;
+        inline void setEnabled(bool enabled) { s_enabled = enabled; }
+
         /** @brief ANSI color codes by name (FG only) */
         enum class Color: int {
             Reset = 0, Bold, Dim, Underline,
@@ -22,14 +26,14 @@ namespace fatigue {
 
         inline std::ostream &operator<<(std::ostream &os, Color code)
         {
-            if (NO_COLOR) return os;
+            if (NO_COLOR || !s_enabled) return os;
             return os << "\033[" << static_cast<int>(code) << "m";
         }
 
         /** @brief Colorize a string with ANSI color codes */
         inline std::string colorize(Color code, std::string const &str)
         {
-            if (NO_COLOR) return str;
+            if (NO_COLOR || !s_enabled) return str;
             return "\033[" + std::to_string(static_cast<int>(code)) + "m" + str + "\033[0m";
         }
     } // namespace color
@@ -103,6 +107,9 @@ namespace fatigue {
     }
 
     namespace hex {
+        /** Check if data matches a hexadecimal string of the same length, which may contain wildcards */
+        bool matches(const std::vector<uint8_t>& data, std::string_view hex);
+
         /**
          * Check if a string is a valid hexadecimal string
          * @param hex The string to check

@@ -58,6 +58,17 @@ namespace fatigue::proc {
     std::string getStatusName(pid_t pid);
 
     /**
+     * Get the time a process started, in clock ticks since boot, or 0 if it doesn't exist
+     * PIDs are reused, but a PID, start time, and boot ID together identify one process
+     */
+    uint64_t getStartTime(pid_t pid);
+
+    /**
+     * Get an ID that is different every time the system boots
+     */
+    std::string getBootId();
+
+    /**
      * Get process cmdline by PID from /proc/[pid]/cmdline, with spaces between arguments
      */
     std::string getCmdline(pid_t pid);
@@ -148,8 +159,9 @@ namespace fatigue::proc {
      * Attach to a process using ptrace, allowing read and write access to memory
      * Should detach from the process when done, or it will be left suspended
      * You will need to be the owner of the process or have the CAP_SYS_PTRACE capability.
+     * @param error: if provided, set to the reason for a failure instead of logging it
      */
-    bool attach(pid_t pid);
+    bool attach(pid_t pid, std::string* error = nullptr);
     /**
      * Detach from a process using ptrace
      */

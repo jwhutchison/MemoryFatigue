@@ -48,6 +48,8 @@ add_executable(
     $<TARGET_OBJECTS:fatigue_objects>
 )
 
+target_compile_definitions(fatigue PRIVATE FATIGUE_VERSION="${PROJECT_VERSION}")
+
 add_executable(
     demo
     demo.cpp

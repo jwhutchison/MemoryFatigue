@@ -90,10 +90,10 @@ namespace fatigue {
             std::string out = std::string(str);
 
             out.erase(out.begin(), std::find_if(out.begin(), out.end(), [](unsigned char ch) {
-                return std::isprint(ch) && !std::isspace(ch);
+                return ch > ' ' && ch != 0x7F; // anything above is part of a UTF-8 character
             }));
             out.erase(std::find_if(out.rbegin(), out.rend(), [](unsigned char ch) {
-                return std::isprint(ch) && !std::isspace(ch);
+                return ch > ' ' && ch != 0x7F; // anything above is part of a UTF-8 character
             }).base(), out.end());
 
             return out;
@@ -109,6 +109,16 @@ namespace fatigue {
 
 
     namespace hex {
+        bool matches(const std::vector<uint8_t>& data, std::string_view hex)
+        {
+            const search::Pattern pattern = search::parsePattern(hex);
+            if (pattern.bytes.empty() || pattern.bytes.size() != data.size()) return false;
+            for (size_t i = 0; i < data.size(); i++) {
+                if (pattern.mask[i] != '?' && pattern.bytes[i] != data[i]) return false;
+            }
+            return true;
+        }
+
         bool isValid(std::string_view hex, bool strict)
         {
             // Remove spaces (so that count is accurate)

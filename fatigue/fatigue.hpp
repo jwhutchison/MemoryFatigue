@@ -8,3 +8,5 @@
 #include "pe.hpp"
 #include "elf.hpp"
 #include "Patch.hpp"
+#include "PatchFile.hpp"
+#include "json.hpp"

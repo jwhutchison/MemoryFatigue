@@ -69,6 +69,32 @@ namespace fatigue::proc {
         return "";
     }
 
+    uint64_t getStartTime(pid_t pid)
+    {
+        std::ifstream file(std::format("/proc/{}/stat", pid));
+        std::string stat;
+        std::getline(file, stat, '\0');
+
+        // The second field is the name in parentheses, and it can contain anything, so start after the last )
+        const size_t nameEnd = stat.rfind(')');
+        if (nameEnd == std::string::npos) return 0;
+
+        // What follows starts at field 3, and the start time is field 22
+        std::istringstream iss{stat.substr(nameEnd + 1)};
+        std::string skip;
+        for (int field = 3; field < 22; field++) iss >> skip;
+        uint64_t startTime = 0;
+        iss >> startTime;
+        return startTime;
+    }
+
+    std::string getBootId()
+    {
+        std::string id;
+        std::ifstream("/proc/sys/kernel/random/boot_id") >> id;
+        return id;
+    }
+
     /** Read /proc/[pid]/cmdline as is, with a null after each argument */
     static std::string readCmdline(pid_t pid)
     {
@@ -309,20 +335,25 @@ namespace fatigue::proc {
         return scope > 0;
     }
 
-    bool attach(pid_t pid)
+    bool attach(pid_t pid, std::string* reason)
     {
+        auto fail = [reason](const std::string& message) {
+            if (reason) *reason = message;
+            else logError(message);
+            return false;
+        };
+
         if (pid <= 0) return false;
 
         // attach to the process, this will initiate a stop
         if(ptrace(PTRACE_ATTACH, pid, 0, 0) != 0) {
             const int error = errno;
-            logError(std::format(
+            return fail(std::format(
                 "Failed to attach to process {}: {}{}", pid, strerror(error),
                 error == EPERM && geteuid() != 0 && isPtraceRestricted()
                     ? "\nkernel.yama.ptrace_scope restricts attaching; run as root or give this executable CAP_SYS_PTRACE"
                     : ""
             ));
-            return false;
         }
 
         // wait for the process to stop
@@ -330,13 +361,11 @@ namespace fatigue::proc {
         do {
             if (waitpid(pid, &status, 0) < 0) {
                 if (errno == EINTR) continue;
-                logError(std::format("Failed to wait for process {}: {}", pid, strerror(errno)));
-                return false;
+                return fail(std::format("Failed to wait for process {}: {}", pid, strerror(errno)));
             }
 
             if (WIFEXITED(status) || WIFSIGNALED(status)) {
-                logError(std::format("Process {} exited while waiting for stop", pid));
-                return false;
+                return fail(std::format("Process {} exited while waiting for stop", pid));
             }
         } while (!WIFSTOPPED(status));
 

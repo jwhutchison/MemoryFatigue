@@ -50,6 +50,7 @@ namespace fatigue {
     void Patch::find()
     {
         m_address = 0;
+        m_selected = 0;
         m_found = false;
 
         if (m_region.isValid()) {
@@ -76,7 +77,7 @@ namespace fatigue {
                     "Patch found {} matches for pattern (pattern may be too loose):\n"
                     "  Region: {}\n"
                     "  Pattern: {}\n"
-                    "  Using first match at {:#x}\n"
+                    "  First match at {:#x}\n"
                     "  Also matched at {}{}",
                     m_matches.size(), m_region.toString(), m_pattern, m_address,
                     show, (m_matches.size() > defaultShowMatches ? "..." : "")
@@ -90,6 +91,17 @@ namespace fatigue {
                 m_region.toString(), m_pattern
             ));
         }
+    }
+
+    bool Patch::select(size_t index)
+    {
+        if (m_applied || index >= m_matches.size()) return false;
+
+        m_selected = index;
+        m_address = m_matches.at(index);
+        m_found = true;
+        backup();
+        return isValid();
     }
 
     void Patch::backup()
@@ -237,9 +249,9 @@ namespace fatigue {
             } else if (m_matches.size() > 1) {
                 out << Color::Yellow << "Multiple matches ✔ " << Color::Reset << std::endl
                     << std::format("{:{}s}", "", labelWidth)
-                    << "Check Patch.matches(); pattern may be too loose" << std::endl
+                    << "Pattern may be too loose" << std::endl
                     << std::format("{:{}s}", "", labelWidth)
-                    << std::format("Using first match at {:#x}", m_address);
+                    << std::format("Using match {} of {} at {:#x}", m_selected + 1, m_matches.size(), m_address);
             } else {
                 out << Color::BrightBlue << "Found ✔" << Color::Reset;
             }
@@ -253,7 +265,10 @@ namespace fatigue {
 
                 // If multiple matches, print the first few
                 if (m_matches.size() > 1) {
-                    for (size_t i = 1; i < showMatches && i < m_matches.size(); i++) {
+                    size_t shown = 1;
+                    for (size_t i = 0; shown < showMatches && i < m_matches.size(); i++) {
+                        if (i == m_selected) continue;
+                        shown++;
                         out << dumpPatternAt(m_matches.at(i), Color::Yellow);
                     }
                     if (m_matches.size() > showMatches) {

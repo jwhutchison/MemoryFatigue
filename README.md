@@ -16,7 +16,7 @@ names. Download from releases and run `fatigue --help` for usage.
 
 IMPORTANT: This CLI tool, in its current form at least, is meant to work with PE processes in Linux memory
 (e.g. Windows games running in Wine). It has _rudimentary_, _experimental_ support for Elf processes, but
-NO PARTICULAR RESULT IS GUARANTEED. Using this tool with an Elf process will force interactive mode.
+NO PARTICULAR RESULT IS GUARANTEED. Patching an Elf process asks for confirmation, unless you use `--yes`.
 
 When invoking the command you can specify the following:
 
@@ -33,9 +33,13 @@ When invoking the command you can specify the following:
                   Decimal or hex (`0x73cece`)
   - `--pattern` - Search for a given memory pattern in the section (see examples)
   - `--offset` - Offset in bytes from the pattern to read or patch, can be negative (only applies with pattern)
+  - `--match` - Which match to use if the pattern is found more than once, starting at 1. Without it, a patch is
+                refused if there is more than one match
 - Actions (may choose one)
   - `--read` - Read and display this many bytes
   - `--patch` - Write the specified hex bytes (see warning)
+  - `--expect` - With `--patch`, only write if these bytes are there now (wildcards allowed)
+  - `--undo` - Undo a patch with the undo file that was saved for it (see below)
   - `--show-maps` - Show a list of process maps for the pid and exit; value can be 'file', 'all', or filter text
                     If 'file', only maps associated with real files will be shown. If 'all', literally all
                     maps, including psuedo and anonymous maps will be shown (you probably don't want this).
@@ -43,11 +47,15 @@ When invoking the command you can specify the following:
 - Flags
   - `-d` or `--dry-run` - Will display information about the address and patch to be applied without actually writing it
   - `-i` or `--interactive` - Will prompt you to continue before searching and patching (gives you an opportunity to abort)
+  - `-y` or `--yes` - Don't ask for confirmation
+  - `-j` or `--json` - Output one JSON object (see below); fails instead of asking for confirmation
+  - `--no-undo` - Don't save an undo file
   - `-v` or `--verbose` - Display extra information during patch (default on for read, dry-run, and interactive)
 - Operational
   - `-P` or `--ptrace` - Use PTRACE for memory operations (do not use this)
   - `-T` or `--timeout` - Wait for n seconds for the process to start
-  - `-D` or `--delay` - Wait for n milliseconds after finding the process before attaching to it (increase to avoid some errors)
+  - `-D` or `--delay` - Wait for n milliseconds after finding the process before attaching to it (increase to avoid some errors).
+                      Defaults to 1000, or 0 with `--pid`
 
 Examples:
 
@@ -83,6 +91,42 @@ Read the ELF process headers from a loaded .so in the process:
 
 ```fatigue -p 17770 --map "steamoverlayvulkanlayer.so" --section header --address 0 --read 64```
 
+Patch only if the current byte is what you expect:
+
+```fatigue -s "sekiro.exe" --pattern "C6 86 ?? ?? 00 00 ?? F3 0F 10 8E ?? ?? 00 00" --offset 6 --expect 01 --patch 00```
+
+### Undo
+
+Before patching, the original bytes are saved to a file in `~/.local/state/fatigue/undo` (or `$XDG_STATE_HOME`), and
+the command to undo it is printed. `--undo` refuses to do anything if the process has exited or restarted, or if the
+bytes have changed since. Undo files are not deleted automatically; they are useless once the process exits. They use
+the [patch file format](docs/patch-files.md).
+
+### JSON
+
+`--json` prints a single object to stdout. Warnings and errors may also be printed to stderr. `ok` is always there; if
+it is false there is an `error` with a `code` and `message`, along with anything that was found before the error.
+Addresses are hex strings: `address` is absolute, `offset` and `matches` are relative to the start of `region`. At most
+100 matches are listed, but `matchCount` is the real number.
+
+```json
+{"process":{"pid":523340,"name":"sekiro.exe","cmdline":"..."},"action":"read","region":{"name":".text","start":"0x140001000","end":"0x142a00000"},"offset":"0x100","address":"0x140001100","size":2,"bytes":"A0A1","ok":true}
+```
+
+### Exit codes
+
+| Exit code | JSON error code | Meaning |
+|---|---|---|
+| 0 | | Success |
+| 1 | `error` | Anything else, e.g. an undo file that can't be read or saved |
+| 2 | `usage` | Invalid arguments |
+| 3 | `process_not_found` | No such process, or it has exited |
+| 4 | `attach_failed` | Not allowed to attach to the process |
+| 5 | `not_found` | Map, section, or pattern not found |
+| 6 | `ambiguous` | Pattern found more than once, use `--match` |
+| 7 | `mismatch` | The bytes are not what `--expect` or the undo file says |
+| 8 | `memory` | Memory can't be read or written, or is out of bounds |
+| 9 | `cancelled` | Not confirmed |
 
 ## Sekiro: Shadows Die Twice Game Patcher
 

@@ -75,4 +75,106 @@ TEST(search_agrees_with_brute_force)
     }
 }
 
+TEST(trim_keeps_utf8)
+{
+    CHECK(string::trim(std::string_view(" \t\0a b\n\0", 8)) == "a b");
+    CHECK(string::trim(" \xC3\xA9 ") == "\xC3\xA9");
+    CHECK(string::trim(" \n").empty());
+}
+
+TEST(hex_matches)
+{
+    CHECK(hex::matches({1, 2, 3}, "01 02 03"));
+    CHECK(hex::matches({1, 2, 3}, "?? 02 ??"));
+    CHECK(!hex::matches({1, 2, 3}, "01 02"));
+    CHECK(!hex::matches({1, 2, 3}, "01 02 04"));
+    CHECK(!hex::matches({}, ""));
+}
+
+TEST(json_strings)
+{
+    CHECK(json::quote("a\"b\\c\n\x01") == "\"a\\\"b\\\\c\\n\\u0001\"");
+    CHECK(json::quote("\xC3\xA9") == "\"\xC3\xA9\"");
+    for (auto bad : {"\xFF", "\xC3", "\xE0\x80\x80", "\xED\xA0\x80", "\xF4\x90\x80\x80"})
+        CHECK(json::quote(bad).starts_with("\"\\ufffd"));
+}
+
+static const std::string PATCH_FILE = R"(# A comment
+format = 1
+name = Autoloot = on
+source = https://example.com/#anchor
+
+[process]
+status = game.exe
+
+[patch first one]
+section = .text
+pattern = C6 86 ?? ??
+match = 2
+offset = -0x10
+expect = 0?
+patch = 00
+
+[patch]
+address = 0x100
+patch = 90 90
+)";
+
+static std::string replaced(std::string text, const std::string& from, const std::string& to)
+{
+    return text.replace(text.find(from), from.size(), to);
+}
+
+TEST(patch_file_round_trip)
+{
+    const std::string text = replaced(PATCH_FILE, "0?", "?? 01");
+    PatchFile file = PatchFile::parse(text);
+    CHECK(file.name == "Autoloot = on");
+    CHECK(file.source == "https://example.com/#anchor");
+    CHECK(file.patches.size() == 2);
+    CHECK(file.patches.at(0).name == "first one");
+    CHECK(file.patches.at(0).offset == -16);
+    CHECK(file.patches.at(1).address == 0x100u);
+    CHECK(PatchFile::parse(file.toString()).toString() == file.toString());
+    CHECK(PatchFile::parse(replaced(text, "\nname", "\r\nname")).name == file.name);
+}
+
+TEST(patch_file_is_strict)
+{
+    const std::string good = replaced(PATCH_FILE, "0?", "00");
+    CHECK(PatchFile::parse(good).patches.size() == 2);
+    auto rejects = [&](const std::string& from, const std::string& to) {
+        bool threw = false;
+        try { PatchFile::parse(replaced(good, from, to)); } catch (const std::invalid_argument&) { threw = true; }
+        if (!threw) std::cerr << "  accepted: " << from << " -> " << to << std::endl;
+        CHECK(threw);
+    };
+    rejects("format = 1", "format = 2");
+    rejects("format = 1\n", "");
+    rejects("name", "nmae");
+    rejects("name", "format");
+    rejects("[process]", "[proces]");
+    rejects("[process]", "[process");
+    rejects("[patch]", "[process]");
+    rejects("status = game.exe", "");
+    rejects("status = game.exe", "status = a\ncmdline = b");
+    rejects("status = game.exe", "pid = 1");
+    rejects("status = game.exe", "pid = 1\nstart-time = 2\nboot-id = 3");
+    rejects("address = 0x100", "");
+    rejects("address = 0x100", "address = 0x100\npattern = AA");
+    rejects("address = 0x100", "address = 0x100\noffset = 1");
+    rejects("address = 0x100", "address = -1");
+    rejects("address = 0x100", "address = 0x-1");
+    rejects("address = 0x100", "address = 100z");
+    rejects("address = 0x100", "address = 0x10000000000000000");
+    rejects("address = 0x100", "absolute = 0x100");
+    rejects("match = 2", "match = 0");
+    rejects("offset = -0x10", "offset = 0x100000000");
+    rejects("C6 86", "?? 86");
+    rejects("patch = 90 90", "patch = 90 9");
+    rejects("patch = 90 90", "patch = 90 ??");
+    rejects("patch = 90 90", "patch =");
+    rejects("patch = 90 90", "");
+}
+
 int main() { return test::runAll(); }
